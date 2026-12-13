@@ -1,46 +1,16 @@
 (() => {
-  const BUTTON_LABELS = [
-    "✕", "○", "□", "△",
-    "L1", "R1", "L2", "R2",
-    "Share", "Opts", "L3", "R3",
-    "↑", "↓", "←", "→", "PS",
-  ];
-
   const cfg = window.PX_CONFIG || {};
   const deadzone = typeof cfg.GAMEPAD_DEADZONE === "number" ? cfg.GAMEPAD_DEADZONE : 0.08;
 
-  const panel = document.getElementById("testerPanel");
-  const toggleBtn = document.getElementById("testerToggleBtn");
-  const padName = document.getElementById("padName");
-  const padHint = document.getElementById("padHint");
-  const deadzoneVal = document.getElementById("deadzoneVal");
-  const lsDot = document.getElementById("lsDot");
-  const rsDot = document.getElementById("rsDot");
-  const lsVal = document.getElementById("lsVal");
-  const rsVal = document.getElementById("rsVal");
-  const l2Fill = document.getElementById("l2Fill");
-  const r2Fill = document.getElementById("r2Fill");
-  const l2Val = document.getElementById("l2Val");
-  const r2Val = document.getElementById("r2Val");
-  const btnMap = document.getElementById("btnMap");
-  const dcStatus = document.getElementById("dcStatus");
-
-  deadzoneVal.textContent = deadzone.toFixed(2);
-
-  // Build button pills once
-  const btnEls = BUTTON_LABELS.map((label) => {
-    const el = document.createElement("span");
-    el.className = "pad-btn";
-    el.textContent = label;
-    btnMap.appendChild(el);
-    return el;
-  });
+  const padBadge = document.getElementById("padBadge");
+  const padLabel = document.getElementById("padLabel");
+  const dcBadge = document.getElementById("dcBadge");
 
   let dataChannel = null;
   let rafId = null;
-  let lastSentPayload = "";
+  let lastPayload = "";
 
-  const applyDeadzone = (v) => (Math.abs(v) < deadzone ? 0 : Math.round(v * 1000) / 1000);
+  const dz = (v) => (Math.abs(v) < deadzone ? 0 : Math.round(v * 1000) / 1000);
   const round2 = (v) => Math.round(v * 100) / 100;
 
   function getActiveGamepad() {
@@ -52,108 +22,72 @@
     return null;
   }
 
+  function updatePadBadge(pad) {
+    const connected = Boolean(pad);
+    padBadge.dataset.connected = String(connected);
+    padLabel.textContent = connected ? "الدراع متصل" : "لا يوجد دراع";
+  }
+
   function buildState(pad) {
     return {
-      axes: [
-        applyDeadzone(pad.axes[0] || 0),
-        applyDeadzone(pad.axes[1] || 0),
-        applyDeadzone(pad.axes[2] || 0),
-        applyDeadzone(pad.axes[3] || 0),
-      ],
-      buttons: pad.buttons.slice(0, BUTTON_LABELS.length).map((b) => (b.pressed ? 1 : 0)),
-      triggers: [
-        round2(pad.buttons[6] ? pad.buttons[6].value : 0),
-        round2(pad.buttons[7] ? pad.buttons[7].value : 0),
-      ],
+      btns: pad.buttons.slice(0, 17).map((b) => (b.pressed ? 1 : 0)),
+      lx: dz(pad.axes[0] || 0),
+      ly: dz(pad.axes[1] || 0),
+      rx: dz(pad.axes[2] || 0),
+      ry: dz(pad.axes[3] || 0),
+      l2: round2(pad.buttons[6] ? pad.buttons[6].value : 0),
+      r2: round2(pad.buttons[7] ? pad.buttons[7].value : 0),
     };
-  }
-
-  function sendGamepadState(state) {
-    if (!dataChannel || dataChannel.readyState !== "open") return;
-    const payload = JSON.stringify(state);
-    if (payload === lastSentPayload) return;
-    lastSentPayload = payload;
-    try {
-      dataChannel.send(payload);
-    } catch (_) {
-      // Channel closing/closed; state listener will update status
-    }
-  }
-
-  function renderTester(pad, state) {
-    if (panel.hidden) return;
-    if (!pad) {
-      padName.textContent = "No controller detected";
-      padHint.textContent = "Press any button on DualSense / GameSir to wake";
-      return;
-    }
-
-    padName.textContent = pad.id;
-    padHint.textContent = `${pad.buttons.length} buttons · ${pad.axes.length} axes`;
-
-    const [lx, ly, rx, ry] = state.axes;
-    lsDot.style.transform = `translate(${lx * 28}px, ${ly * 28}px)`;
-    rsDot.style.transform = `translate(${rx * 28}px, ${ry * 28}px)`;
-    lsVal.textContent = `L: ${lx.toFixed(2)}, ${ly.toFixed(2)}`;
-    rsVal.textContent = `R: ${rx.toFixed(2)}, ${ry.toFixed(2)}`;
-
-    const [l2, r2] = state.triggers;
-    l2Fill.style.width = `${l2 * 100}%`;
-    r2Fill.style.width = `${r2 * 100}%`;
-    l2Val.textContent = l2.toFixed(2);
-    r2Val.textContent = r2.toFixed(2);
-
-    btnEls.forEach((el, i) => {
-      el.classList.toggle("pressed", Boolean(state.buttons[i]));
-    });
   }
 
   function tick() {
     const pad = getActiveGamepad();
-    if (pad) {
-      const state = buildState(pad);
-      sendGamepadState(state);
-      renderTester(pad, state);
-    } else {
-      renderTester(null, null);
+    updatePadBadge(pad);
+
+    if (pad && dataChannel && dataChannel.readyState === "open") {
+      const payload = JSON.stringify(buildState(pad));
+      if (payload !== lastPayload) {
+        lastPayload = payload;
+        try {
+          dataChannel.send(payload);
+        } catch (_) {
+          // Channel closing; state listener updates badge
+        }
+      }
     }
 
-    const shouldRun = !panel.hidden || (dataChannel && dataChannel.readyState === "open");
-    rafId = shouldRun ? requestAnimationFrame(tick) : null;
+    rafId = dataChannel && dataChannel.readyState === "open" ? requestAnimationFrame(tick) : null;
   }
 
   function ensureLoop() {
     if (!rafId) rafId = requestAnimationFrame(tick);
   }
 
-  toggleBtn.addEventListener("click", () => {
-    const open = panel.hidden;
-    panel.hidden = !open;
-    toggleBtn.classList.toggle("active", open);
-    toggleBtn.setAttribute("aria-expanded", String(open));
-    if (open) ensureLoop();
+  window.addEventListener("gamepadconnected", (e) => {
+    updatePadBadge(e.gamepad);
+    ensureLoop();
   });
 
-  window.addEventListener("gamepadconnected", ensureLoop);
-  window.addEventListener("gamepaddisconnected", () => renderTester(getActiveGamepad(), null));
+  window.addEventListener("gamepaddisconnected", () => {
+    updatePadBadge(getActiveGamepad());
+  });
 
-  // Exposed for webrtc.js to bind/unbind the "gamepad" DataChannel
   window.PX_GAMEPAD = {
     setDataChannel(dc) {
       dataChannel = dc;
-      lastSentPayload = "";
+      lastPayload = "";
       if (!dc) {
-        dcStatus.textContent = 'Channel "gamepad": idle';
+        dcBadge.textContent = "DC: --";
         return;
       }
-      const updateStatus = () => {
-        dcStatus.textContent = `Channel "gamepad": ${dc.readyState}`;
+      const sync = () => {
+        dcBadge.textContent = `DC: ${dc.readyState === "open" ? "متصلة" : dc.readyState}`;
         if (dc.readyState === "open") ensureLoop();
       };
-      dc.addEventListener("open", updateStatus);
-      dc.addEventListener("close", updateStatus);
-      dc.addEventListener("error", updateStatus);
-      updateStatus();
+      dc.addEventListener("open", sync);
+      dc.addEventListener("close", sync);
+      dc.addEventListener("error", sync);
+      sync();
     },
   };
 })();

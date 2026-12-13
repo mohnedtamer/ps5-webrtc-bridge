@@ -4,35 +4,65 @@
   const icePath = cfg.ICE_CONFIG_PATH || "/ice-config";
   const offerPath = cfg.OFFER_PATH || "/offer";
 
+  const MODE_LABELS = { fit: "احتواء", cover: "قص", stretch: "تمديد" };
+
   const stage = document.getElementById("stage");
   const video = document.getElementById("remoteVideo");
-  const connBadge = document.getElementById("connBadge");
-  const connLabel = document.getElementById("connLabel");
-  const metricsEl = document.getElementById("metrics");
-  const errorBanner = document.getElementById("errorBanner");
-  const connectBtn = document.getElementById("connectBtn");
+  const startBtn = document.getElementById("startBtn");
+  const sessionBtn = document.getElementById("sessionBtn");
   const muteBtn = document.getElementById("muteBtn");
   const fullscreenBtn = document.getElementById("fullscreenBtn");
+  const connBadge = document.getElementById("connBadge");
+  const connLabel = document.getElementById("connLabel");
+  const displayMenuBtn = document.getElementById("displayMenuBtn");
+  const displayMenu = document.getElementById("displayMenu");
+  const modeOpts = document.querySelectorAll(".mode-opt");
+  const zoomWrap = document.getElementById("zoomWrap");
+  const zoomRange = document.getElementById("zoomRange");
+  const zoomVal = document.getElementById("zoomVal");
+  const errorToast = document.getElementById("errorToast");
 
   let pc = null;
-  let statsTimer = null;
+  let hudTimer = null;
+
+  function showError(msg) {
+    errorToast.textContent = msg || "";
+    errorToast.hidden = !msg;
+  }
 
   function setState(state, label) {
     connBadge.dataset.state = state;
     connLabel.textContent = label;
     const active = state === "connecting" || state === "connected";
-    connectBtn.textContent = active ? "Disconnect" : "Connect";
-    connectBtn.classList.toggle("primary", !active);
+    sessionBtn.textContent = active ? "إنهاء الجلسة" : "بدء الجلسة";
+    sessionBtn.classList.toggle("connected", active);
   }
 
-  function showError(msg) {
-    errorBanner.textContent = msg || "";
-    errorBanner.classList.toggle("visible", Boolean(msg));
+  function syncMuteBtn() {
+    muteBtn.textContent = video.muted ? "تشغيل الصوت" : "كتم الصوت";
+    muteBtn.classList.toggle("active", video.muted);
+  }
+
+  function revealHud() {
+    stage.classList.remove("hud-hidden");
+    clearTimeout(hudTimer);
+    if (!stage.classList.contains("has-stream") || !displayMenu.hidden) return;
+    hudTimer = setTimeout(() => {
+      stage.classList.add("hud-hidden");
+    }, 3000);
+  }
+
+  function applyDisplayMode(mode) {
+    stage.dataset.fit = mode;
+    displayMenuBtn.textContent = `العرض: ${MODE_LABELS[mode] || mode}`;
+    modeOpts.forEach((btn) => btn.classList.toggle("active", btn.dataset.mode === mode));
+    zoomWrap.hidden = mode !== "cover";
+    video.style.transform = mode === "cover" ? `scale(${zoomRange.value})` : "";
   }
 
   async function fetchIceServers() {
     const res = await fetch(`${apiBase}${icePath}`, { method: "GET" });
-    if (!res.ok) throw new Error(`ICE config failed (${res.status})`);
+    if (!res.ok) throw new Error(`فشل جلب إعدادات ICE (${res.status})`);
     const data = await res.json();
     return Array.isArray(data) ? data : data.iceServers || [];
   }
@@ -55,45 +85,21 @@
     });
   }
 
-  async function pollStats() {
-    if (!pc) return;
-    try {
-      const stats = await pc.getStats();
-      let ping = "--";
-      let fps = "--";
-      stats.forEach((report) => {
-        if (report.type === "candidate-pair" && report.state === "succeeded" && report.currentRoundTripTime != null) {
-          ping = Math.round(report.currentRoundTripTime * 1000);
-        }
-        if (report.type === "inbound-rtp" && report.kind === "video" && report.framesPerSecond != null) {
-          fps = Math.round(report.framesPerSecond);
-        }
-      });
-      metricsEl.textContent = `Ping: ${ping} ms · FPS: ${fps}`;
-    } catch (_) {
-      // Ignore transient stats errors during teardown
-    }
-  }
-
   function disconnect() {
-    if (statsTimer) {
-      clearInterval(statsTimer);
-      statsTimer = null;
-    }
+    clearTimeout(hudTimer);
+    stage.classList.remove("hud-hidden", "has-stream");
     if (window.PX_GAMEPAD) window.PX_GAMEPAD.setDataChannel(null);
     if (pc) {
       pc.close();
       pc = null;
     }
     video.srcObject = null;
-    stage.classList.remove("has-stream");
-    metricsEl.textContent = "Ping: -- ms · FPS: --";
-    setState("disconnected", "Disconnected");
+    setState("disconnected", "غير متصل");
   }
 
   async function connect() {
     showError("");
-    setState("connecting", "Connecting");
+    setState("connecting", "جاري الاتصال...");
 
     try {
       const iceServers = await fetchIceServers();
@@ -105,24 +111,33 @@
       const dc = pc.createDataChannel("gamepad", { ordered: false, maxRetransmits: 0 });
       if (window.PX_GAMEPAD) window.PX_GAMEPAD.setDataChannel(dc);
 
-      pc.ontrack = (event) => {
+      pc.ontrack = async (event) => {
         if (!video.srcObject) {
           video.srcObject = event.streams[0] || new MediaStream([event.track]);
         } else if (!event.streams[0]) {
           video.srcObject.addTrack(event.track);
         }
         stage.classList.add("has-stream");
-        video.play().catch(() => {});
+        revealHud();
+
+        try {
+          await video.play();
+        } catch (_) {
+          // Safari blocks unmuted autoplay without gesture; mute briefly so video starts
+          video.muted = true;
+          syncMuteBtn();
+          video.play().catch(() => {});
+        }
       };
 
       pc.onconnectionstatechange = () => {
         if (!pc) return;
         const s = pc.connectionState;
         if (s === "connected") {
-          setState("connected", "Connected");
-          if (!statsTimer) statsTimer = setInterval(pollStats, 1000);
+          setState("connected", "متصل");
+          revealHud();
         } else if (s === "failed" || s === "disconnected" || s === "closed") {
-          if (s === "failed") showError("WebRTC connection failed.");
+          if (s === "failed") showError("فشل اتصال WebRTC.");
           disconnect();
         }
       };
@@ -139,28 +154,49 @@
           type: pc.localDescription.type,
         }),
       });
-      if (!res.ok) throw new Error(`Offer failed (${res.status})`);
+      if (!res.ok) throw new Error(`فشل إرسال Offer (${res.status})`);
 
       const answer = await res.json();
       await pc.setRemoteDescription(new RTCSessionDescription(answer));
     } catch (err) {
-      showError(err && err.message ? err.message : "Failed to connect.");
+      showError(err && err.message ? err.message : "تعذر الاتصال.");
       disconnect();
-      setState("error", "Error");
+      setState("error", "خطأ");
     }
   }
 
-  connectBtn.addEventListener("click", () => {
-    if (pc) disconnect();
-    else connect();
-  });
+  // Events
+  startBtn.addEventListener("click", connect);
+  sessionBtn.addEventListener("click", () => (pc ? disconnect() : connect()));
 
   muteBtn.addEventListener("click", () => {
     video.muted = !video.muted;
-    const unmuted = !video.muted;
-    muteBtn.textContent = unmuted ? "Mute" : "Unmute";
-    muteBtn.classList.toggle("active", unmuted);
-    if (unmuted) video.play().catch(() => {});
+    syncMuteBtn();
+    if (!video.muted) video.play().catch(() => {});
+    revealHud();
+  });
+
+  displayMenuBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const open = displayMenu.hidden;
+    displayMenu.hidden = !open;
+    displayMenuBtn.setAttribute("aria-expanded", String(open));
+    revealHud();
+  });
+
+  modeOpts.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      applyDisplayMode(btn.dataset.mode);
+      revealHud();
+    });
+  });
+
+  zoomRange.addEventListener("input", () => {
+    zoomVal.textContent = `${Number(zoomRange.value).toFixed(2)}x`;
+    if (stage.dataset.fit === "cover") {
+      video.style.transform = `scale(${zoomRange.value})`;
+    }
+    revealHud();
   });
 
   fullscreenBtn.addEventListener("click", async () => {
@@ -171,24 +207,38 @@
       return;
     }
 
-    // iOS Safari only supports native fullscreen on <video> via webkitEnterFullscreen
     try {
       if (stage.requestFullscreen) {
         await stage.requestFullscreen();
+        revealHud();
         return;
       }
       if (stage.webkitRequestFullscreen) {
         stage.webkitRequestFullscreen();
+        revealHud();
         return;
       }
     } catch (_) {
-      // Fall through to iOS video fullscreen
+      // Fallback for iOS Safari
     }
 
     if (typeof video.webkitEnterFullscreen === "function") {
       video.webkitEnterFullscreen();
     } else {
-      showError("Fullscreen is not supported in this browser.");
+      showError("ملء الشاشة غير مدعوم في هذا المتصفح.");
     }
   });
+
+  stage.addEventListener("pointerdown", (e) => {
+    if (!displayMenu.contains(e.target) && e.target !== displayMenuBtn) {
+      displayMenu.hidden = true;
+      displayMenuBtn.setAttribute("aria-expanded", "false");
+    }
+    revealHud();
+  });
+  stage.addEventListener("pointermove", revealHud);
+  window.addEventListener("keydown", revealHud);
+
+  syncMuteBtn();
+  applyDisplayMode("fit");
 })();
