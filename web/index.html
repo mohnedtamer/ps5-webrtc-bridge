@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>PX Raid — بث PS5</title>
+  <title>PX Raid</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
@@ -19,15 +19,10 @@
     <video id="remoteVideo" playsinline webkit-playsinline autoplay></video>
 
     <div id="idleOverlay" class="idle-overlay">
-      <div class="idle-copy">
-        <h1 class="idle-brand" dir="ltr">
-          <span class="brand-mark" aria-hidden="true"></span>
-          <span>PX Raid</span>
-        </h1>
-        <p class="idle-subtitle">
-          بث <bdi dir="ltr">PS5</bdi> بدقة <bdi dir="ltr">1080p</bdi> مع تحكم مباشر بالذراع عبر <bdi dir="ltr">WebRTC</bdi>
-        </p>
-      </div>
+      <h1 class="idle-brand" dir="ltr">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>PX Raid</span>
+      </h1>
       <button id="startBtn" class="btn-primary" type="button">بدء الجلسة</button>
     </div>
 
@@ -73,12 +68,18 @@
           </div>
         </div>
 
-        <button id="fullscreenBtn" class="hud-btn" type="button">
-          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+        <button id="fullscreenBtn" class="hud-btn" type="button" aria-pressed="false" aria-label="ملء الشاشة">
+          <svg class="btn-icon icon-fs-enter" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M8 3H5a2 2 0 0 0-2 2v3" />
             <path d="M21 8V5a2 2 0 0 0-2-2h-3" />
             <path d="M3 16v3a2 2 0 0 0 2 2h3" />
             <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+          </svg>
+          <svg class="btn-icon icon-fs-exit" viewBox="0 0 24 24" aria-hidden="true" hidden>
+            <path d="M8 3v3a2 2 0 0 1-2 2H3" />
+            <path d="M21 8h-3a2 2 0 0 1-2-2V3" />
+            <path d="M3 16h3a2 2 0 0 1 2 2v3" />
+            <path d="M16 21v-3a2 2 0 0 1 2-2h3" />
           </svg>
           <span class="btn-label">ملء الشاشة</span>
         </button>

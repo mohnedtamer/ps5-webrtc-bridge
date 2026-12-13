@@ -12,6 +12,8 @@
   const sessionBtn = document.getElementById("sessionBtn");
   const muteBtn = document.getElementById("muteBtn");
   const fullscreenBtn = document.getElementById("fullscreenBtn");
+  const fsEnterIcon = fullscreenBtn.querySelector(".icon-fs-enter");
+  const fsExitIcon = fullscreenBtn.querySelector(".icon-fs-exit");
   const connBadge = document.getElementById("connBadge");
   const connLabel = document.getElementById("connLabel");
   const displayMenuBtn = document.getElementById("displayMenuBtn");
@@ -24,6 +26,73 @@
 
   let pc = null;
   let hudTimer = null;
+  let videoNativeFs = false;
+
+  function isFullscreen() {
+    return Boolean(
+      document.fullscreenElement ||
+      document.webkitFullscreenElement ||
+      videoNativeFs ||
+      stage.classList.contains("fullscreen-fallback")
+    );
+  }
+
+  function syncFullscreenUi() {
+    const active = isFullscreen();
+    const label = active ? "تصغير الشاشة" : "ملء الشاشة";
+    setBtnLabel(fullscreenBtn, label);
+    fullscreenBtn.classList.toggle("active", active);
+    fullscreenBtn.setAttribute("aria-pressed", String(active));
+    fullscreenBtn.setAttribute("aria-label", label);
+    if (fsEnterIcon) fsEnterIcon.hidden = active;
+    if (fsExitIcon) fsExitIcon.hidden = !active;
+  }
+
+  async function exitFullscreen() {
+    stage.classList.remove("fullscreen-fallback");
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if (fsEl) {
+      if (document.exitFullscreen) await document.exitFullscreen().catch(() => {});
+      else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+    } else if (videoNativeFs && typeof video.webkitExitFullscreen === "function") {
+      video.webkitExitFullscreen();
+    }
+    syncFullscreenUi();
+  }
+
+  async function enterFullscreen() {
+    const targets = [stage, video];
+    for (const el of targets) {
+      try {
+        if (el.requestFullscreen) {
+          await el.requestFullscreen();
+          syncFullscreenUi();
+          return;
+        }
+        if (el.webkitRequestFullscreen) {
+          el.webkitRequestFullscreen();
+          syncFullscreenUi();
+          return;
+        }
+      } catch (_) {
+        // Try next fullscreen strategy
+      }
+    }
+
+    if (typeof video.webkitEnterFullscreen === "function" && video.readyState >= 1) {
+      try {
+        video.webkitEnterFullscreen();
+        return;
+      } catch (_) {
+        // Fall through to viewport fallback
+      }
+    }
+
+    // iOS Safari fallback when Fullscreen API is unavailable for non-video containers
+    stage.classList.add("fullscreen-fallback");
+    window.scrollTo(0, 1);
+    syncFullscreenUi();
+  }
 
   function showError(msg) {
     errorToast.textContent = msg || "";
@@ -52,7 +121,9 @@
   function revealHud() {
     stage.classList.remove("hud-hidden");
     clearTimeout(hudTimer);
-    if (!stage.classList.contains("has-stream") || !displayMenu.hidden) return;
+    const shouldAutoHide =
+      (stage.classList.contains("has-stream") || isFullscreen()) && displayMenu.hidden;
+    if (!shouldAutoHide) return;
     hudTimer = setTimeout(() => {
       stage.classList.add("hud-hidden");
     }, 3000);
@@ -206,34 +277,43 @@
   });
 
   fullscreenBtn.addEventListener("click", async () => {
-    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
-    if (fsEl) {
-      if (document.exitFullscreen) await document.exitFullscreen();
-      else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
-      return;
-    }
-
-    try {
-      if (stage.requestFullscreen) {
-        await stage.requestFullscreen();
-        revealHud();
-        return;
-      }
-      if (stage.webkitRequestFullscreen) {
-        stage.webkitRequestFullscreen();
-        revealHud();
-        return;
-      }
-    } catch (_) {
-      // Fallback for iOS Safari
-    }
-
-    if (typeof video.webkitEnterFullscreen === "function") {
-      video.webkitEnterFullscreen();
+    if (isFullscreen()) {
+      await exitFullscreen();
     } else {
-      showError("ملء الشاشة غير مدعوم في هذا المتصفح");
+      await enterFullscreen();
     }
+    revealHud();
   });
+
+  document.addEventListener("fullscreenchange", () => {
+    if (!document.fullscreenElement) stage.classList.remove("fullscreen-fallback");
+    syncFullscreenUi();
+    revealHud();
+  });
+
+  document.addEventListener("webkitfullscreenchange", () => {
+    if (!document.webkitFullscreenElement) stage.classList.remove("fullscreen-fallback");
+    syncFullscreenUi();
+    revealHud();
+  });
+
+  video.addEventListener("webkitbeginfullscreen", () => {
+    videoNativeFs = true;
+    syncFullscreenUi();
+  });
+
+  video.addEventListener("webkitendfullscreen", () => {
+    videoNativeFs = false;
+    syncFullscreenUi();
+    revealHud();
+  });
+
+  window.addEventListener("orientationchange", () => {
+    syncFullscreenUi();
+    revealHud();
+  });
+
+  window.addEventListener("resize", syncFullscreenUi);
 
   stage.addEventListener("pointerdown", (e) => {
     if (!displayMenu.contains(e.target) && e.target !== displayMenuBtn) {
@@ -243,8 +323,14 @@
     revealHud();
   });
   stage.addEventListener("pointermove", revealHud);
-  window.addEventListener("keydown", revealHud);
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && stage.classList.contains("fullscreen-fallback")) {
+      exitFullscreen();
+    }
+    revealHud();
+  });
 
   syncMuteBtn();
+  syncFullscreenUi();
   applyDisplayMode("fit");
 })();
