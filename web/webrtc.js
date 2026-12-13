@@ -30,16 +30,22 @@
     errorToast.hidden = !msg;
   }
 
+  function setBtnLabel(btn, text) {
+    const labelEl = btn.querySelector(".btn-label");
+    if (labelEl) labelEl.textContent = text;
+    else btn.textContent = text;
+  }
+
   function setState(state, label) {
     connBadge.dataset.state = state;
     connLabel.textContent = label;
     const active = state === "connecting" || state === "connected";
-    sessionBtn.textContent = active ? "إنهاء الجلسة" : "بدء الجلسة";
+    setBtnLabel(sessionBtn, active ? "إنهاء الجلسة" : "بدء الجلسة");
     sessionBtn.classList.toggle("connected", active);
   }
 
   function syncMuteBtn() {
-    muteBtn.textContent = video.muted ? "تشغيل الصوت" : "كتم الصوت";
+    setBtnLabel(muteBtn, video.muted ? "تشغيل الصوت" : "كتم الصوت");
     muteBtn.classList.toggle("active", video.muted);
   }
 
@@ -54,7 +60,7 @@
 
   function applyDisplayMode(mode) {
     stage.dataset.fit = mode;
-    displayMenuBtn.textContent = `العرض: ${MODE_LABELS[mode] || mode}`;
+    setBtnLabel(displayMenuBtn, `العرض: ${MODE_LABELS[mode] || mode}`);
     modeOpts.forEach((btn) => btn.classList.toggle("active", btn.dataset.mode === mode));
     zoomWrap.hidden = mode !== "cover";
     video.style.transform = mode === "cover" ? `scale(${zoomRange.value})` : "";
@@ -99,7 +105,7 @@
 
   async function connect() {
     showError("");
-    setState("connecting", "جاري الاتصال...");
+    setState("connecting", "جاري الاتصال");
 
     try {
       const iceServers = await fetchIceServers();
@@ -137,7 +143,7 @@
           setState("connected", "متصل");
           revealHud();
         } else if (s === "failed" || s === "disconnected" || s === "closed") {
-          if (s === "failed") showError("فشل اتصال WebRTC.");
+          if (s === "failed") showError("فشل اتصال WebRTC");
           disconnect();
         }
       };
@@ -159,7 +165,7 @@
       const answer = await res.json();
       await pc.setRemoteDescription(new RTCSessionDescription(answer));
     } catch (err) {
-      showError(err && err.message ? err.message : "تعذر الاتصال.");
+      showError(err && err.message ? err.message : "تعذر الاتصال");
       disconnect();
       setState("error", "خطأ");
     }
@@ -225,7 +231,7 @@
     if (typeof video.webkitEnterFullscreen === "function") {
       video.webkitEnterFullscreen();
     } else {
-      showError("ملء الشاشة غير مدعوم في هذا المتصفح.");
+      showError("ملء الشاشة غير مدعوم في هذا المتصفح");
     }
   });
 

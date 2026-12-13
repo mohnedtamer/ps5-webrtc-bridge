@@ -63,6 +63,13 @@
     if (!rafId) rafId = requestAnimationFrame(tick);
   }
 
+  const DC_LABELS = {
+    connecting: "التحكم: يتصل",
+    open: "التحكم: متصل",
+    closing: "التحكم: يغلق",
+    closed: "التحكم: مغلق",
+  };
+
   window.addEventListener("gamepadconnected", (e) => {
     updatePadBadge(e.gamepad);
     ensureLoop();
@@ -72,16 +79,18 @@
     updatePadBadge(getActiveGamepad());
   });
 
+  updatePadBadge(getActiveGamepad());
+
   window.PX_GAMEPAD = {
     setDataChannel(dc) {
       dataChannel = dc;
       lastPayload = "";
       if (!dc) {
-        dcBadge.textContent = "DC: --";
+        dcBadge.textContent = "التحكم: --";
         return;
       }
       const sync = () => {
-        dcBadge.textContent = `DC: ${dc.readyState === "open" ? "متصلة" : dc.readyState}`;
+        dcBadge.textContent = DC_LABELS[dc.readyState] || "التحكم: --";
         if (dc.readyState === "open") ensureLoop();
       };
       dc.addEventListener("open", sync);

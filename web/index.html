@@ -6,55 +6,86 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>PX Raid — بث PS5</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    rel="stylesheet"
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Arabic:wght@400;500;600&display=swap"
+  />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <main id="stage" class="stage" data-fit="fit">
     <video id="remoteVideo" playsinline webkit-playsinline autoplay></video>
 
-    <!-- شاشة البداية قبل الاتصال -->
     <div id="idleOverlay" class="idle-overlay">
-      <div class="idle-brand">
-        <span class="brand-dot" aria-hidden="true"></span>
-        <span>PX RAID</span>
+      <div class="idle-copy">
+        <h1 class="idle-brand" dir="ltr">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span>PX Raid</span>
+        </h1>
+        <p class="idle-subtitle">
+          بث <bdi dir="ltr">PS5</bdi> بدقة <bdi dir="ltr">1080p</bdi> مع تحكم مباشر بالذراع عبر <bdi dir="ltr">WebRTC</bdi>
+        </p>
       </div>
       <button id="startBtn" class="btn-primary" type="button">بدء الجلسة</button>
     </div>
 
-    <!-- شريط التحكم العائم (Floating HUD) -->
     <header id="hud" class="hud" aria-label="أدوات التحكم">
-      <div class="hud-group">
+      <div class="hud-group hud-status">
         <span id="connBadge" class="pill" data-state="disconnected">
           <span class="dot" aria-hidden="true"></span>
           <span id="connLabel">غير متصل</span>
         </span>
-        <span id="dcBadge" class="pill muted-pill" title="قناة التحكم">DC: --</span>
+        <span id="dcBadge" class="pill muted-pill" title="قناة التحكم">التحكم: --</span>
         <span id="padBadge" class="pill muted-pill" data-connected="false">
           <span class="dot" aria-hidden="true"></span>
           <span id="padLabel">لا يوجد دراع</span>
         </span>
       </div>
 
-      <div class="hud-group">
-        <button id="muteBtn" class="hud-btn" type="button" aria-label="كتم أو تشغيل الصوت">كتم الصوت</button>
+      <div class="hud-group hud-actions">
+        <button id="muteBtn" class="hud-btn" type="button" aria-label="كتم أو تشغيل الصوت">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+          </svg>
+          <span class="btn-label">كتم الصوت</span>
+        </button>
 
         <div class="menu-wrap">
           <button id="displayMenuBtn" class="hud-btn" type="button" aria-expanded="false" aria-controls="displayMenu">
-            العرض: احتواء
+            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="5" width="18" height="14" rx="2" />
+              <path d="M8 21h8" />
+            </svg>
+            <span class="btn-label">العرض: احتواء</span>
           </button>
           <div id="displayMenu" class="display-menu" hidden>
-            <button type="button" class="mode-opt active" data-mode="fit">احتواء (16:9)</button>
-            <button type="button" class="mode-opt" data-mode="cover">قص / ملء الشاشة</button>
+            <button type="button" class="mode-opt active" data-mode="fit">احتواء (<bdi dir="ltr">16:9</bdi>)</button>
+            <button type="button" class="mode-opt" data-mode="cover">قص وملء الشاشة</button>
             <button type="button" class="mode-opt" data-mode="stretch">تمديد</button>
             <label id="zoomWrap" class="zoom-wrap" hidden>
-              <span>التكبير: <strong id="zoomVal">1.00x</strong></span>
+              <span>التكبير: <strong id="zoomVal" dir="ltr">1.00x</strong></span>
               <input id="zoomRange" type="range" min="1" max="1.5" step="0.02" value="1" />
             </label>
           </div>
         </div>
 
-        <button id="fullscreenBtn" class="hud-btn" type="button">ملء الشاشة</button>
-        <button id="sessionBtn" class="hud-btn danger" type="button">بدء الجلسة</button>
+        <button id="fullscreenBtn" class="hud-btn" type="button">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M8 3H5a2 2 0 0 0-2 2v3" />
+            <path d="M21 8V5a2 2 0 0 0-2-2h-3" />
+            <path d="M3 16v3a2 2 0 0 0 2 2h3" />
+            <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+          </svg>
+          <span class="btn-label">ملء الشاشة</span>
+        </button>
+
+        <button id="sessionBtn" class="hud-btn danger" type="button">
+          <span class="btn-label">بدء الجلسة</span>
+        </button>
       </div>
     </header>
 
