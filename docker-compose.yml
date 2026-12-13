@@ -1,0 +1,9 @@
+services:
+  webrtc-bridge:
+    build: ./app
+    container_name: ps5-webrtc-bridge
+    restart: unless-stopped
+    cpus: "1.5"
+    mem_limit: 2g
+    env_file:
+      - .env

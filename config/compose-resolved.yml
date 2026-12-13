@@ -1,0 +1,21 @@
+name: ps5-webrtc-bridge
+services:
+  webrtc-bridge:
+    restart: unless-stopped
+    container_name: ps5-webrtc-bridge
+    cpus: 1.5
+    environment:
+      PS5_HOST: 192.168.1.100
+      TURN_CREDENTIAL: change_me
+      TURN_URL: turn:turn.pxraid.com:3478
+      TURN_USERNAME: change_me
+      TURNS_URL: turns:turn.pxraid.com:5349
+    mem_limit: "2147483648"
+    networks:
+      default: null
+    build:
+      context: /home/ubuntu/ps5-webrtc-bridge/app
+      dockerfile: Dockerfile
+networks:
+  default:
+    name: ps5-webrtc-bridge_default

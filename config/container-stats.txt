@@ -1,0 +1,2 @@
+CONTAINER ID   NAME                CPU %     MEM USAGE / LIMIT   MEM %     NET I/O         BLOCK I/O     PIDS
+21b40c357b62   ps5-webrtc-bridge   0.01%     13.56MiB / 2GiB     0.66%     1.46kB / 126B   0B / 1.97MB   1
