@@ -1,0 +1,380 @@
+:root {
+  --bg: #000000;
+  --surface: #0c0c0f;
+  --surface-2: #16161c;
+  --border: #262630;
+  --text: #f5f5f7;
+  --muted: #8e8e98;
+  --pink: #e58baf;
+  --pink-dim: rgba(229, 139, 175, 0.16);
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --err: #f87171;
+  --radius: 12px;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  min-height: 100dvh;
+  color-scheme: dark;
+}
+
+.app {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: max(14px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right))
+    max(20px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* Header */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  font-size: 15px;
+}
+
+.brand-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--pink);
+  box-shadow: 0 0 12px var(--pink);
+}
+
+.status-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.badge-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--muted);
+}
+
+.badge[data-state="connecting"] .badge-dot {
+  background: var(--warn);
+}
+
+.badge[data-state="connected"] .badge-dot {
+  background: var(--ok);
+}
+
+.badge[data-state="error"] .badge-dot {
+  background: var(--err);
+}
+
+.metrics {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+/* Video Stage */
+.stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.stage:fullscreen,
+.stage:-webkit-full-screen {
+  border-radius: 0;
+  border: none;
+  width: 100vw;
+  height: 100dvh;
+}
+
+video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+  display: block;
+}
+
+.stage-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  pointer-events: none;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+  padding: 16px;
+}
+
+.stage-placeholder strong {
+  color: var(--pink);
+  font-size: 15px;
+  letter-spacing: 0.05em;
+}
+
+.stage.has-stream .stage-placeholder {
+  display: none;
+}
+
+/* Controls */
+.controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.btn-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+button {
+  appearance: none;
+  -webkit-appearance: none;
+  touch-action: manipulation;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 9px 14px;
+  border-radius: 10px;
+  transition: border-color 0.15s, background 0.15s, transform 0.08s;
+}
+
+button:active {
+  transform: scale(0.97);
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+button.primary {
+  background: var(--pink);
+  border-color: var(--pink);
+  color: #000;
+}
+
+button.active {
+  border-color: var(--pink);
+  background: var(--pink-dim);
+  color: var(--pink);
+}
+
+.error-banner {
+  display: none;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  background: rgba(248, 113, 113, 0.1);
+  color: var(--err);
+  font-size: 12px;
+}
+
+.error-banner.visible {
+  display: block;
+}
+
+/* Gamepad Tester Panel */
+.tester {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tester[hidden] {
+  display: none;
+}
+
+.tester-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.tester-name {
+  color: var(--pink);
+  font-weight: 600;
+}
+
+.tester-hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.tester-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px;
+}
+
+.card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.card-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.sticks-row {
+  display: flex;
+  justify-content: space-around;
+  gap: 10px;
+}
+
+.stick-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.stick-pad {
+  position: relative;
+  width: 76px;
+  height: 76px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: #08080a;
+}
+
+.stick-dot {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border-radius: 999px;
+  background: var(--pink);
+  box-shadow: 0 0 8px var(--pink);
+}
+
+.stick-vals {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.trigger-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.trigger-label {
+  width: 24px;
+  color: var(--muted);
+}
+
+.trigger-bar {
+  flex: 1;
+  height: 8px;
+  border-radius: 999px;
+  background: #08080a;
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.trigger-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--pink);
+}
+
+.btn-map {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pad-btn {
+  min-width: 34px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: #08080a;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.pad-btn.pressed {
+  background: var(--pink);
+  border-color: var(--pink);
+  color: #000;
+}
