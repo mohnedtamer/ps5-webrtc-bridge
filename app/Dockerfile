@@ -42,6 +42,8 @@ RUN git clone --depth 1 --recurse-submodules --shallow-submodules \
     && rm -rf /tmp/build-chiaki
 
 WORKDIR /app
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY server.py /app/server.py
 
 EXPOSE 8080
