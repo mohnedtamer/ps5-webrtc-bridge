@@ -188,10 +188,19 @@
     video.style.transform = mode === "cover" ? `scale(${zoomRange.value})` : "";
   }
 
+  async function readJsonSafe(res, label) {
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch (_) {
+      throw new Error(`استجابة ${label} غير صالحة (ليست JSON)`);
+    }
+  }
+
   async function fetchIceServers() {
     const res = await fetch(`${apiBase}${icePath}`, { method: "GET" });
     if (!res.ok) throw new Error(`فشل جلب إعدادات ICE (${res.status})`);
-    const data = await res.json();
+    const data = await readJsonSafe(res, "ICE");
     return Array.isArray(data) ? data : data.iceServers || [];
   }
 
@@ -302,7 +311,10 @@
       });
       if (!res.ok) throw new Error(`فشل إرسال Offer (${res.status})`);
 
-      const answer = await res.json();
+      const answer = await readJsonSafe(res, "Offer");
+      if (!answer || typeof answer.sdp !== "string" || typeof answer.type !== "string") {
+        throw new Error("بيانات SDP غير مكتملة من السيرفر");
+      }
       await pc.setRemoteDescription(new RTCSessionDescription(answer));
     } catch (err) {
       showError(err && err.message ? err.message : "تعذر الاتصال");
