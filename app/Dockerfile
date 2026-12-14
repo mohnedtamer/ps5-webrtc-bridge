@@ -28,8 +28,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && pip install --no-cache-dir protobuf
 
 WORKDIR /tmp/build-chiaki
+COPY chiaki_bridge.c /tmp/build-chiaki/chiaki_bridge.c
 RUN git clone --depth 1 --recurse-submodules --shallow-submodules \
     https://github.com/chiaki-ng/chiaki-ng.git src \
+    && printf '\nadd_executable(chiaki-bridge /tmp/build-chiaki/chiaki_bridge.c)\ntarget_link_libraries(chiaki-bridge chiaki-lib)\ninstall(TARGETS chiaki-bridge RUNTIME DESTINATION bin)\n' >> src/CMakeLists.txt \
     && cmake -S src -B out -G Ninja \
        -DCMAKE_BUILD_TYPE=Release \
        -DCHIAKI_ENABLE_GUI=OFF \

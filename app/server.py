@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import shutil
+import struct
 import time
 
 from aiohttp import web
@@ -14,7 +15,7 @@ from aiortc import (
     RTCPeerConnection,
     RTCSessionDescription,
 )
-from av import AudioFrame, VideoFrame
+from av import AudioFrame, AudioResampler, CodecContext, Packet, VideoFrame
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("px-bridge")
@@ -25,6 +26,25 @@ DEFAULT_CORS_ORIGINS = {
     "http://localhost:8080",
     "http://127.0.0.1:8080",
 }
+
+# Standard W3C Gamepad button index -> ChiakiControllerButton bitmask (controller.h)
+GAMEPAD_BUTTON_MAP: tuple[tuple[int, int], ...] = (
+    (0, 1 << 0),   # Cross
+    (1, 1 << 1),   # Circle (Moon)
+    (2, 1 << 2),   # Square (Box)
+    (3, 1 << 3),   # Triangle (Pyramid)
+    (4, 1 << 8),   # L1
+    (5, 1 << 9),   # R1
+    (8, 1 << 13),  # Share
+    (9, 1 << 12),  # Options
+    (10, 1 << 10), # L3
+    (11, 1 << 11), # R3
+    (12, 1 << 6),  # D-Pad Up
+    (13, 1 << 7),  # D-Pad Down
+    (14, 1 << 4),  # D-Pad Left
+    (15, 1 << 5),  # D-Pad Right
+    (16, 1 << 15), # PS
+)
 
 PEER_CONNECTIONS: set[RTCPeerConnection] = set()
 
@@ -65,67 +85,167 @@ def to_rtc_ice_servers(raw_servers: list[dict]) -> list[RTCIceServer]:
     ]
 
 
+def _push_latest(queue: asyncio.Queue, item) -> None:
+    if queue.full():
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+    try:
+        queue.put_nowait(item)
+    except asyncio.QueueFull:
+        pass
+
+
+def _clamp_i16(val: float) -> int:
+    scaled = int(round(max(-1.0, min(1.0, float(val))) * 32767))
+    return max(-32767, min(32767, scaled))
+
+
+def _clamp_u8(val: float) -> int:
+    scaled = int(round(max(0.0, min(1.0, float(val))) * 255))
+    return max(0, min(255, scaled))
+
+
 class ChiakiSession:
-    """Manages chiaki-ng CLI process and forwards browser gamepad JSON."""
+    """Manages chiaki-bridge (libchiaki) subprocess, A/V decoding, and gamepad input."""
 
     def __init__(self) -> None:
         self.proc: asyncio.subprocess.Process | None = None
         self.ps5_host = os.getenv("PS5_HOST", "").strip()
         self.regist_key = os.getenv("PS5_REGIST_KEY", "").strip()
         self.wakeup_key = os.getenv("PS5_WAKEUP_KEY", "").strip()
-        self.last_gamepad: dict | None = None
+        self.video_queue: asyncio.Queue[VideoFrame] = asyncio.Queue(maxsize=4)
+        self.audio_queue: asyncio.Queue[AudioFrame] = asyncio.Queue(maxsize=16)
+        self._tasks: list[asyncio.Task] = []
+        self._video_decoder = CodecContext.create("h264", "r")
+        self._audio_decoder = CodecContext.create("opus", "r")
+        self._audio_decoder.sample_rate = 48000
+        self._audio_decoder.channels = 2
+        self._resampler = AudioResampler(format="s16", layout="stereo", rate=48000)
 
     async def start(self) -> None:
-        chiaki_bin = shutil.which("chiaki") or shutil.which("chiaki-cli")
-        if not chiaki_bin or not self.ps5_host or not self.regist_key:
-            log.info("chiaki-ng standby (missing binary, PS5_HOST, or PS5_REGIST_KEY)")
+        bridge_bin = shutil.which("chiaki-bridge")
+        if not bridge_bin or not self.ps5_host or not self.regist_key:
+            log.info("chiaki-bridge standby (missing binary, PS5_HOST, or PS5_REGIST_KEY)")
             return
 
-        # shortcut: chiaki CLI stream flags/pipes need live PS5 pairing verification
-        if self.wakeup_key:
+        chiaki_cli = shutil.which("chiaki") or shutil.which("chiaki-cli")
+        wake_key = self.wakeup_key or self.regist_key
+        if chiaki_cli and wake_key:
             try:
                 wake = await asyncio.create_subprocess_exec(
-                    chiaki_bin,
+                    chiaki_cli,
                     "wakeup",
+                    "-5",
+                    "-r",
+                    wake_key[:8],
                     "-h",
                     self.ps5_host,
-                    "-r",
-                    self.wakeup_key,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
-                await asyncio.wait_for(wake.wait(), timeout=5.0)
+                await asyncio.wait_for(wake.wait(), timeout=3.0)
             except Exception as exc:
                 log.warning("chiaki wakeup skipped: %s", exc)
 
         try:
             self.proc = await asyncio.create_subprocess_exec(
-                chiaki_bin,
-                "stream",
-                "-h",
-                self.ps5_host,
-                "-r",
-                self.regist_key,
+                bridge_bin,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=4 * 1024 * 1024,
             )
-            log.info("chiaki-ng process started (pid=%s)", self.proc.pid)
+            log.info("chiaki-bridge started (pid=%s)", self.proc.pid)
+            self._tasks.append(asyncio.create_task(self._read_stdout()))
+            self._tasks.append(asyncio.create_task(self._read_stderr()))
         except Exception as exc:
-            log.warning("failed to start chiaki-ng: %s", exc)
+            log.warning("failed to start chiaki-bridge: %s", exc)
             self.proc = None
 
+    async def _read_stderr(self) -> None:
+        assert self.proc and self.proc.stderr
+        try:
+            while True:
+                line = await self.proc.stderr.readline()
+                if not line:
+                    break
+                log.info("%s", line.decode("utf-8", errors="replace").rstrip())
+        except asyncio.CancelledError:
+            pass
+
+    async def _read_stdout(self) -> None:
+        assert self.proc and self.proc.stdout
+        try:
+            while True:
+                header = await self.proc.stdout.readexactly(5)
+                pkt_type = chr(header[0])
+                (length,) = struct.unpack("<I", header[1:5])
+                payload = await self.proc.stdout.readexactly(length) if length else b""
+
+                if pkt_type == "V":
+                    self._decode_video(payload)
+                elif pkt_type == "A":
+                    self._decode_audio(payload)
+                elif pkt_type == "H" and len(payload) >= 10:
+                    channels = payload[0] or 2
+                    rate = struct.unpack("<I", payload[2:6])[0] or 48000
+                    self._audio_decoder.channels = channels
+                    self._audio_decoder.sample_rate = rate
+        except (asyncio.IncompleteReadError, asyncio.CancelledError):
+            pass
+        except Exception as exc:
+            log.warning("chiaki-bridge stream reader stopped: %s", exc)
+
+    def _decode_video(self, payload: bytes) -> None:
+        try:
+            for frame in self._video_decoder.decode(Packet(payload)):
+                _push_latest(self.video_queue, frame)
+        except Exception:
+            pass
+
+    def _decode_audio(self, payload: bytes) -> None:
+        try:
+            for frame in self._audio_decoder.decode(Packet(payload)):
+                for resampled in self._resampler.resample(frame):
+                    _push_latest(self.audio_queue, resampled)
+        except Exception:
+            pass
+
     def send_gamepad(self, state: dict) -> None:
-        self.last_gamepad = state
-        if self.proc and self.proc.stdin and not self.proc.stdin.is_closing():
-            try:
-                line = (json.dumps(state, separators=(",", ":")) + "\n").encode("utf-8")
-                self.proc.stdin.write(line)
-            except Exception:
-                pass
+        if not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
+            return
+
+        btns_arr = state.get("btns") or []
+        mask = 0
+        for idx, bit in GAMEPAD_BUTTON_MAP:
+            if idx < len(btns_arr) and btns_arr[idx]:
+                mask |= bit
+
+        l2 = _clamp_u8(state.get("l2", 0.0))
+        r2 = _clamp_u8(state.get("r2", 0.0))
+        lx = _clamp_i16(state.get("lx", 0.0))
+        ly = _clamp_i16(state.get("ly", 0.0))
+        rx = _clamp_i16(state.get("rx", 0.0))
+        ry = _clamp_i16(state.get("ry", 0.0))
+
+        cmd = f"C {mask} {l2} {r2} {lx} {ly} {rx} {ry}\n".encode("ascii")
+        try:
+            self.proc.stdin.write(cmd)
+        except Exception:
+            pass
 
     async def stop(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+
         if self.proc and self.proc.returncode is None:
+            if self.proc.stdin and not self.proc.stdin.is_closing():
+                self.proc.stdin.close()
             self.proc.terminate()
             try:
                 await asyncio.wait_for(self.proc.wait(), timeout=3.0)
@@ -137,8 +257,9 @@ class ChiakiSession:
 class BridgeVideoTrack(MediaStreamTrack):
     kind = "video"
 
-    def __init__(self, width: int = 1280, height: int = 720, fps: int = 30) -> None:
+    def __init__(self, session: ChiakiSession, width: int = 1280, height: int = 720, fps: int = 30) -> None:
         super().__init__()
+        self.session = session
         self.width = width
         self.height = height
         self.fps = fps
@@ -147,28 +268,32 @@ class BridgeVideoTrack(MediaStreamTrack):
         self._time_base = fractions.Fraction(1, 90000)
 
     async def recv(self) -> VideoFrame:
-        step = 1.0 / self.fps
-        if self._start is None:
-            self._start = time.monotonic()
-        else:
+        try:
+            frame = await asyncio.wait_for(self.session.video_queue.get(), timeout=0.5)
+            if self._start is None:
+                self._start = time.monotonic()
+            self._pts = int((time.monotonic() - self._start) * 90000)
+            frame.pts = self._pts
+            frame.time_base = self._time_base
+            return frame
+        except asyncio.TimeoutError:
+            if self._start is None:
+                self._start = time.monotonic()
             self._pts += int(90000 / self.fps)
-            wait = (self._start + (self._pts / 90000.0)) - time.monotonic()
-            if wait > 0:
-                await asyncio.sleep(wait)
-
-        frame = VideoFrame(width=self.width, height=self.height, format="yuv420p")
-        for plane in frame.planes:
-            plane.update(bytes(plane.buffer_size))
-        frame.pts = self._pts
-        frame.time_base = self._time_base
-        return frame
+            frame = VideoFrame(width=self.width, height=self.height, format="yuv420p")
+            for plane in frame.planes:
+                plane.update(bytes(plane.buffer_size))
+            frame.pts = self._pts
+            frame.time_base = self._time_base
+            return frame
 
 
 class BridgeAudioTrack(MediaStreamTrack):
     kind = "audio"
 
-    def __init__(self, sample_rate: int = 48000, samples: int = 960) -> None:
+    def __init__(self, session: ChiakiSession, sample_rate: int = 48000, samples: int = 960) -> None:
         super().__init__()
+        self.session = session
         self.sample_rate = sample_rate
         self.samples = samples
         self._start: float | None = None
@@ -176,21 +301,25 @@ class BridgeAudioTrack(MediaStreamTrack):
         self._time_base = fractions.Fraction(1, sample_rate)
 
     async def recv(self) -> AudioFrame:
-        if self._start is None:
-            self._start = time.monotonic()
-        else:
+        try:
+            frame = await asyncio.wait_for(self.session.audio_queue.get(), timeout=0.05)
+            if self._start is None:
+                self._start = time.monotonic()
+            self._pts += frame.samples
+            frame.pts = self._pts
+            frame.time_base = self._time_base
+            return frame
+        except asyncio.TimeoutError:
+            if self._start is None:
+                self._start = time.monotonic()
             self._pts += self.samples
-            wait = (self._start + (self._pts / self.sample_rate)) - time.monotonic()
-            if wait > 0:
-                await asyncio.sleep(wait)
-
-        frame = AudioFrame(format="s16", layout="stereo", samples=self.samples)
-        frame.sample_rate = self.sample_rate
-        frame.pts = self._pts
-        frame.time_base = self._time_base
-        for plane in frame.planes:
-            plane.update(bytes(plane.buffer_size))
-        return frame
+            frame = AudioFrame(format="s16", layout="stereo", samples=self.samples)
+            frame.sample_rate = self.sample_rate
+            frame.pts = self._pts
+            frame.time_base = self._time_base
+            for plane in frame.planes:
+                plane.update(bytes(plane.buffer_size))
+            return frame
 
 
 @web.middleware
@@ -214,14 +343,6 @@ async def cors_middleware(request: web.Request, handler) -> web.StreamResponse:
     return resp
 
 
-async def handle_health(_: web.Request) -> web.Response:
-    return web.json_response({"status": "ok", "activePeers": len(PEER_CONNECTIONS)})
-
-
-async def handle_ice_config(_: web.Request) -> web.Response:
-    return web.json_response({"iceServers": build_ice_servers()})
-
-
 async def wait_ice_gathering(pc: RTCPeerConnection, timeout: float = 2.0) -> None:
     if pc.iceGatheringState == "complete":
         return
@@ -236,6 +357,14 @@ async def wait_ice_gathering(pc: RTCPeerConnection, timeout: float = 2.0) -> Non
         await asyncio.wait_for(done.wait(), timeout=timeout)
     except asyncio.TimeoutError:
         pass
+
+
+async def handle_health(_: web.Request) -> web.Response:
+    return web.json_response({"status": "ok", "activePeers": len(PEER_CONNECTIONS)})
+
+
+async def handle_ice_config(_: web.Request) -> web.Response:
+    return web.json_response({"iceServers": build_ice_servers()})
 
 
 async def handle_offer(request: web.Request) -> web.Response:
@@ -285,8 +414,8 @@ async def handle_offer(request: web.Request) -> web.Response:
                 session.send_gamepad(state)
 
     await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type=sdp_type))
-    pc.addTrack(BridgeVideoTrack())
-    pc.addTrack(BridgeAudioTrack())
+    pc.addTrack(BridgeVideoTrack(session))
+    pc.addTrack(BridgeAudioTrack(session))
 
     answer = await pc.createAnswer()
     await pc.setLocalDescription(answer)
