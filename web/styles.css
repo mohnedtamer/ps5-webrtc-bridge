@@ -9,7 +9,8 @@
   --text-secondary: #a1a1a6;
   --text-muted: #85858b;
   --accent: #e58baf;
-  --accent-surface: rgba(229, 139, 175, 0.14);
+  --accent-hover: #ee9fbd;
+  --accent-surface: rgba(229, 139, 175, 0.24);
   --ok: #4cc38a;
   --warn: #e5a93b;
   --err: #e5484d;
@@ -53,6 +54,18 @@ body {
   -webkit-user-select: none;
 }
 
+html.is-fullscreen-fallback,
+html.is-fullscreen-fallback body {
+  width: 100vw;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+html.is-fullscreen-fallback body > :not(#stage) {
+  display: none;
+}
+
 .stage:fullscreen,
 .stage:-webkit-full-screen,
 .stage.fullscreen-fallback {
@@ -60,8 +73,12 @@ body {
   inset: 0;
   width: 100vw;
   height: 100dvh;
-  z-index: 100;
+  z-index: 9999;
   background: var(--bg);
+}
+
+.stage.fullscreen-fallback {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 
 .stage video {
@@ -265,7 +282,7 @@ input:focus-visible {
 .btn-primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #0f0f10;
+  color: #000000;
   font-size: 14px;
   font-weight: 600;
   height: 44px;
@@ -274,8 +291,8 @@ input:focus-visible {
 }
 
 .btn-primary:hover {
-  background: #eb9ebb;
-  border-color: #eb9ebb;
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 .hud-btn.active {

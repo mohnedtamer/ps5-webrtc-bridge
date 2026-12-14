@@ -32,9 +32,15 @@
     return Boolean(
       document.fullscreenElement ||
       document.webkitFullscreenElement ||
+      video.webkitPresentingFullscreen ||
       videoNativeFs ||
       stage.classList.contains("fullscreen-fallback")
     );
+  }
+
+  function setFallbackFullscreen(active) {
+    stage.classList.toggle("fullscreen-fallback", active);
+    document.documentElement.classList.toggle("is-fullscreen-fallback", active);
   }
 
   function syncFullscreenUi() {
@@ -49,14 +55,15 @@
   }
 
   async function exitFullscreen() {
-    stage.classList.remove("fullscreen-fallback");
+    setFallbackFullscreen(false);
     const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
     if (fsEl) {
       if (document.exitFullscreen) await document.exitFullscreen().catch(() => {});
       else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
-    } else if (videoNativeFs && typeof video.webkitExitFullscreen === "function") {
+    } else if ((video.webkitPresentingFullscreen || videoNativeFs) && typeof video.webkitExitFullscreen === "function") {
       video.webkitExitFullscreen();
     }
+    videoNativeFs = Boolean(video.webkitPresentingFullscreen);
     syncFullscreenUi();
   }
 
@@ -66,30 +73,38 @@
       try {
         if (el.requestFullscreen) {
           await el.requestFullscreen();
-          syncFullscreenUi();
-          return;
-        }
-        if (el.webkitRequestFullscreen) {
+          if (document.fullscreenElement || document.webkitFullscreenElement) {
+            syncFullscreenUi();
+            return;
+          }
+        } else if (el.webkitRequestFullscreen) {
           el.webkitRequestFullscreen();
-          syncFullscreenUi();
-          return;
+          await new Promise((r) => setTimeout(r, 80));
+          if (document.fullscreenElement || document.webkitFullscreenElement) {
+            syncFullscreenUi();
+            return;
+          }
         }
       } catch (_) {
         // Try next fullscreen strategy
       }
     }
 
-    if (typeof video.webkitEnterFullscreen === "function" && video.readyState >= 1) {
+    if (typeof video.webkitEnterFullscreen === "function" && video.webkitSupportsFullscreen && video.readyState >= 1) {
       try {
         video.webkitEnterFullscreen();
-        return;
+        await new Promise((r) => setTimeout(r, 120));
+        if (video.webkitPresentingFullscreen || videoNativeFs) {
+          syncFullscreenUi();
+          return;
+        }
       } catch (_) {
         // Fall through to viewport fallback
       }
     }
 
-    // iOS Safari fallback when Fullscreen API is unavailable for non-video containers
-    stage.classList.add("fullscreen-fallback");
+    // iOS Safari fallback when native Fullscreen API is unavailable
+    setFallbackFullscreen(true);
     window.scrollTo(0, 1);
     syncFullscreenUi();
   }
@@ -286,13 +301,13 @@
   });
 
   document.addEventListener("fullscreenchange", () => {
-    if (!document.fullscreenElement) stage.classList.remove("fullscreen-fallback");
+    if (!document.fullscreenElement) setFallbackFullscreen(false);
     syncFullscreenUi();
     revealHud();
   });
 
   document.addEventListener("webkitfullscreenchange", () => {
-    if (!document.webkitFullscreenElement) stage.classList.remove("fullscreen-fallback");
+    if (!document.webkitFullscreenElement) setFallbackFullscreen(false);
     syncFullscreenUi();
     revealHud();
   });
