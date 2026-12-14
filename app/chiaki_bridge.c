@@ -1,10 +1,5 @@
-#include <chiaki/base64.h>
-#include <chiaki/common.h>
-#include <chiaki/controller.h>
-#include <chiaki/log.h>
-#include <chiaki/remote/holepunch.h>
-#include <chiaki/session.h>
-
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -12,7 +7,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
+
+#include <chiaki/base64.h>
+#include <chiaki/common.h>
+#include <chiaki/controller.h>
+#include <chiaki/log.h>
+#include <chiaki/remote/holepunch.h>
+#include <chiaki/session.h>
 
 static pthread_mutex_t g_out_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile sig_atomic_t g_running = 1;
