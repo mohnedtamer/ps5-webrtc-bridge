@@ -121,7 +121,7 @@ class ChiakiSession:
         self._video_decoder = CodecContext.create("h264", "r")
         self._audio_decoder = CodecContext.create("opus", "r")
         self._audio_decoder.sample_rate = 48000
-        self._audio_decoder.channels = 2
+        self._audio_decoder.layout = "stereo"
         self._resampler = AudioResampler(format="s16", layout="stereo", rate=48000)
 
     async def start(self) -> None:
@@ -191,8 +191,11 @@ class ChiakiSession:
                 elif pkt_type == "H" and len(payload) >= 10:
                     channels = payload[0] or 2
                     rate = struct.unpack("<I", payload[2:6])[0] or 48000
-                    self._audio_decoder.channels = channels
-                    self._audio_decoder.sample_rate = rate
+                    try:
+                        self._audio_decoder.layout = "mono" if channels == 1 else "stereo"
+                        self._audio_decoder.sample_rate = rate
+                    except Exception:
+                        pass
         except (asyncio.IncompleteReadError, asyncio.CancelledError):
             pass
         except Exception as exc:
