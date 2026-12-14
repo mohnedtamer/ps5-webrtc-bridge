@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import fractions
 import json
 import logging
@@ -7,7 +8,7 @@ import shutil
 import struct
 import time
 
-from aiohttp import web
+from aiohttp import ClientSession, ClientTimeout, web
 from aiortc import (
     MediaStreamTrack,
     RTCConfiguration,
@@ -47,6 +48,93 @@ GAMEPAD_BUTTON_MAP: tuple[tuple[int, int], ...] = (
 )
 
 PEER_CONNECTIONS: set[RTCPeerConnection] = set()
+
+PSN_CLIENT_ID = "ba495a24-818c-472b-b12d-ff231c1b5745"
+PSN_CLIENT_SECRET = "mvaiZkRsAsI1IBkY"
+PSN_TOKEN_URL = "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/token"
+PSN_REDIRECT_URI = "https://remoteplay.dl.playstation.net/remoteplay/redirect"
+PSN_SCOPE = (
+    "psn:clientapp "
+    "referenceDataService:countryConfig.read "
+    "pushNotification:webSocket.desktop.connect "
+    "sessionManager:remotePlaySession.system.update"
+)
+PSN_TOKEN_STATE_PATH = os.getenv("PSN_TOKEN_STATE_PATH", "/tmp/psn_token_state.json")
+_PSN_TOKEN_LOCK = asyncio.Lock()
+
+
+def _load_psn_token_state() -> dict:
+    try:
+        with open(PSN_TOKEN_STATE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_psn_token_state(state: dict) -> None:
+    try:
+        with open(PSN_TOKEN_STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+    except Exception as exc:
+        log.warning("failed to save PSN token state: %s", exc)
+
+
+async def ensure_psn_access_token() -> str:
+    """Return a valid PSN OAuth access token, refreshing via PSN_REFRESH_TOKEN when needed."""
+    async with _PSN_TOKEN_LOCK:
+        state = _load_psn_token_state()
+        access_token = state.get("access_token") or os.getenv("PSN_OAUTH_TOKEN", "").strip()
+        refresh_token = state.get("refresh_token") or os.getenv("PSN_REFRESH_TOKEN", "").strip()
+        expires_at = float(state.get("expires_at") or 0.0)
+
+        now = time.time()
+        # Refresh if missing access token, or if refresh_token is available and token is untracked/expiring
+        needs_refresh = (not access_token) or (bool(refresh_token) and now >= (expires_at - 120))
+        if not needs_refresh:
+            return access_token
+
+        if not refresh_token:
+            return access_token
+
+        auth_raw = f"{PSN_CLIENT_ID}:{PSN_CLIENT_SECRET}".encode("ascii")
+        headers = {
+            "Authorization": "Basic " + base64.b64encode(auth_raw).decode("ascii"),
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        form = {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "scope": PSN_SCOPE,
+            "redirect_uri": PSN_REDIRECT_URI,
+        }
+
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=15)) as http:
+                async with http.post(PSN_TOKEN_URL, headers=headers, data=form) as resp:
+                    if resp.status != 200:
+                        body = await resp.text()
+                        log.warning("PSN token refresh failed (%s): %s", resp.status, body)
+                        return access_token
+                    data = await resp.json()
+        except Exception as exc:
+            log.warning("PSN token refresh error: %s", exc)
+            return access_token
+
+        new_access = (data.get("access_token") or "").strip()
+        if not new_access:
+            return access_token
+
+        new_refresh = (data.get("refresh_token") or refresh_token).strip()
+        expires_in = int(data.get("expires_in") or 3600)
+        new_state = {
+            "access_token": new_access,
+            "refresh_token": new_refresh,
+            "expires_at": time.time() + expires_in,
+        }
+        _save_psn_token_state(new_state)
+        log.info("PSN OAuth access token refreshed (expires_in=%ss)", expires_in)
+        return new_access
 
 
 def get_allowed_origins() -> set[str]:
@@ -113,6 +201,7 @@ class ChiakiSession:
     def __init__(self) -> None:
         self.proc: asyncio.subprocess.Process | None = None
         self.psn_token = os.getenv("PSN_OAUTH_TOKEN", "").strip()
+        self.psn_refresh_token = os.getenv("PSN_REFRESH_TOKEN", "").strip()
         self.psn_account_id = os.getenv("PSN_ACCOUNT_ID", "").strip()
         self.ps5_host = os.getenv("PS5_HOST", "").strip()
         self.regist_key = os.getenv("PS5_REGIST_KEY", "").strip()
@@ -128,11 +217,19 @@ class ChiakiSession:
 
     async def start(self) -> None:
         bridge_bin = shutil.which("chiaki-bridge")
-        has_psn = bool(self.psn_token and self.psn_account_id)
+        has_psn = bool((self.psn_token or self.psn_refresh_token) and self.psn_account_id)
         has_local = bool(self.ps5_host and self.regist_key)
         if not bridge_bin or (not has_psn and not has_local):
-            log.info("chiaki-bridge standby (set PSN_OAUTH_TOKEN+PSN_ACCOUNT_ID or PS5_HOST+PS5_REGIST_KEY)")
+            log.info("chiaki-bridge standby (set PSN_OAUTH_TOKEN/PSN_REFRESH_TOKEN+PSN_ACCOUNT_ID or PS5_HOST+PS5_REGIST_KEY)")
             return
+
+        child_env = os.environ.copy()
+        if has_psn:
+            fresh_token = await ensure_psn_access_token()
+            if not fresh_token:
+                log.warning("PSN access token unavailable after refresh")
+                return
+            child_env["PSN_OAUTH_TOKEN"] = fresh_token
 
         if not has_psn and has_local:
             chiaki_cli = shutil.which("chiaki") or shutil.which("chiaki-cli")
@@ -160,6 +257,7 @@ class ChiakiSession:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=child_env,
                 limit=4 * 1024 * 1024,
             )
             log.info("chiaki-bridge started (pid=%s)", self.proc.pid)

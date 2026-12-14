@@ -101,9 +101,9 @@ def main() -> int:
 
     print("\n# Add these lines to your .env file:")
     print(f"PSN_OAUTH_TOKEN={access_token}")
-    print(f"PSN_ACCOUNT_ID={psn_account_id}")
     if token_data.get("refresh_token"):
-        print(f"# PSN_REFRESH_TOKEN={token_data['refresh_token']}")
+        print(f"PSN_REFRESH_TOKEN={token_data['refresh_token']}")
+    print(f"PSN_ACCOUNT_ID={psn_account_id}")
     return 0
 
 
