@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from datetime import datetime, timezone
 import fractions
 import json
 import logging
@@ -7,6 +8,7 @@ import os
 import shutil
 import struct
 import time
+from urllib.parse import parse_qs, quote, urlparse
 
 from aiohttp import ClientSession, ClientTimeout, web
 from aiortc import (
@@ -24,6 +26,7 @@ log = logging.getLogger("px-bridge")
 DEFAULT_CORS_ORIGINS = {
     "https://ps5-webrtc-bridge.pages.dev",
     "https://pxraid.com",
+    "https://www.pxraid.com",
     "http://localhost:8080",
     "http://127.0.0.1:8080",
 }
@@ -80,6 +83,157 @@ def _save_psn_token_state(state: dict) -> None:
         log.warning("failed to save PSN token state: %s", exc)
 
 
+def _parse_expires_at(raw) -> float:
+    if raw is None or raw == "":
+        return 0.0
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val / 1000.0 if val > 1e12 else val
+    s = str(raw).strip()
+    if s.isdigit():
+        val = float(s)
+        return val / 1000.0 if val > 1e12 else val
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+def _iso_utc(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
+def _psn_basic_headers() -> dict[str, str]:
+    auth_raw = f"{PSN_CLIENT_ID}:{PSN_CLIENT_SECRET}".encode("ascii")
+    return {
+        "Authorization": "Basic " + base64.b64encode(auth_raw).decode("ascii"),
+        "Content-Type": "application/x-www-form-urlencoded",
+    }
+
+
+async def _sony_refresh_token(refresh_token: str) -> dict | None:
+    form = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "scope": PSN_SCOPE,
+        "redirect_uri": PSN_REDIRECT_URI,
+    }
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=15)) as http:
+            async with http.post(PSN_TOKEN_URL, headers=_psn_basic_headers(), data=form) as resp:
+                if resp.status != 200:
+                    body = await resp.text()
+                    log.warning("PSN token refresh failed (%s): %s", resp.status, body)
+                    return None
+                return await resp.json()
+    except Exception as exc:
+        log.warning("PSN token refresh error: %s", exc)
+        return None
+
+
+async def _sony_exchange_code(code: str) -> tuple[str, str, int, str]:
+    headers = _psn_basic_headers()
+    form = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "scope": PSN_SCOPE,
+        "redirect_uri": PSN_REDIRECT_URI,
+    }
+    async with ClientSession(timeout=ClientTimeout(total=15)) as http:
+        async with http.post(PSN_TOKEN_URL, headers=headers, data=form) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                raise web.HTTPBadRequest(text=json.dumps({"error": f"Sony token exchange failed ({resp.status})", "detail": body}), content_type="application/json")
+            token_data = await resp.json()
+
+        access_token = (token_data.get("access_token") or "").strip()
+        refresh_token = (token_data.get("refresh_token") or "").strip()
+        expires_in = int(token_data.get("expires_in") or 3600)
+        if not access_token or not refresh_token:
+            raise web.HTTPBadRequest(text=json.dumps({"error": "Missing access_token or refresh_token from Sony"}), content_type="application/json")
+
+        auth_only = {"Authorization": headers["Authorization"]}
+        async with http.get(f"{PSN_TOKEN_URL}/{quote(access_token)}", headers=auth_only) as resp:
+            if resp.status != 200:
+                raise web.HTTPBadRequest(text=json.dumps({"error": f"Sony account lookup failed ({resp.status})"}), content_type="application/json")
+            account_info = await resp.json()
+
+    user_id = account_info.get("user_id")
+    if user_id is None:
+        raise web.HTTPBadRequest(text=json.dumps({"error": "Sony user_id missing"}), content_type="application/json")
+
+    psn_account_id = base64.b64encode(int(user_id).to_bytes(8, "little")).decode("ascii")
+    return access_token, refresh_token, expires_in, psn_account_id
+
+
+def _supabase_cfg() -> tuple[str, str]:
+    url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    return url, key
+
+
+def _supabase_headers(service_key: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+    h = {
+        "apikey": service_key,
+        "Authorization": f"Bearer {service_key}",
+        "Content-Type": "application/json",
+    }
+    if extra:
+        h.update(extra)
+    return h
+
+
+async def resolve_console_psn_credentials(console_id: str) -> tuple[str, str]:
+    """Fetch & refresh PSN credentials for a specific console_id from Supabase."""
+    sb_url, sb_key = _supabase_cfg()
+    if not sb_url or not sb_key:
+        raise web.HTTPInternalServerError(text=json.dumps({"error": "Supabase is not configured"}), content_type="application/json")
+
+    async with ClientSession(timeout=ClientTimeout(total=15)) as http:
+        q = f"{sb_url}/rest/v1/console_psn_tokens?console_id=eq.{quote(console_id)}&select=psn_access_token,psn_refresh_token,psn_account_id,expires_at"
+        async with http.get(q, headers=_supabase_headers(sb_key)) as resp:
+            if resp.status != 200:
+                raise web.HTTPBadGateway(text=json.dumps({"error": f"Supabase token lookup failed ({resp.status})"}), content_type="application/json")
+            rows = await resp.json()
+
+        if not rows:
+            raise web.HTTPNotFound(text=json.dumps({"error": "Console PSN tokens not found"}), content_type="application/json")
+
+        row = rows[0]
+        access_token = (row.get("psn_access_token") or "").strip()
+        refresh_token = (row.get("psn_refresh_token") or "").strip()
+        account_id = (row.get("psn_account_id") or "").strip()
+        expires_at = _parse_expires_at(row.get("expires_at"))
+
+        if not account_id:
+            raise web.HTTPBadRequest(text=json.dumps({"error": "Console psn_account_id missing"}), content_type="application/json")
+
+        now = time.time()
+        if (not access_token or now >= (expires_at - 120)) and refresh_token:
+            refreshed = await _sony_refresh_token(refresh_token)
+            if refreshed and refreshed.get("access_token"):
+                access_token = refreshed["access_token"].strip()
+                refresh_token = (refreshed.get("refresh_token") or refresh_token).strip()
+                expires_in = int(refreshed.get("expires_in") or 3600)
+                patch_body = {
+                    "psn_access_token": access_token,
+                    "psn_refresh_token": refresh_token,
+                    "expires_at": _iso_utc(time.time() + expires_in),
+                }
+                patch_url = f"{sb_url}/rest/v1/console_psn_tokens?console_id=eq.{quote(console_id)}"
+                async with http.patch(patch_url, headers=_supabase_headers(sb_key, {"Prefer": "return=minimal"}), json=patch_body) as presp:
+                    if presp.status >= 400:
+                        log.warning("Failed to update refreshed token in Supabase (%s)", presp.status)
+
+        if not access_token:
+            raise web.HTTPBadGateway(text=json.dumps({"error": "Unable to obtain valid PSN access token"}), content_type="application/json")
+
+        return access_token, account_id
+
+
 async def ensure_psn_access_token() -> str:
     """Return a valid PSN OAuth access token, refreshing via PSN_REFRESH_TOKEN when needed."""
     async with _PSN_TOKEN_LOCK:
@@ -97,28 +251,8 @@ async def ensure_psn_access_token() -> str:
         if not refresh_token:
             return access_token
 
-        auth_raw = f"{PSN_CLIENT_ID}:{PSN_CLIENT_SECRET}".encode("ascii")
-        headers = {
-            "Authorization": "Basic " + base64.b64encode(auth_raw).decode("ascii"),
-            "Content-Type": "application/x-www-form-urlencoded",
-        }
-        form = {
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "scope": PSN_SCOPE,
-            "redirect_uri": PSN_REDIRECT_URI,
-        }
-
-        try:
-            async with ClientSession(timeout=ClientTimeout(total=15)) as http:
-                async with http.post(PSN_TOKEN_URL, headers=headers, data=form) as resp:
-                    if resp.status != 200:
-                        body = await resp.text()
-                        log.warning("PSN token refresh failed (%s): %s", resp.status, body)
-                        return access_token
-                    data = await resp.json()
-        except Exception as exc:
-            log.warning("PSN token refresh error: %s", exc)
+        data = await _sony_refresh_token(refresh_token)
+        if not data:
             return access_token
 
         new_access = (data.get("access_token") or "").strip()
@@ -198,11 +332,12 @@ def _clamp_u8(val: float) -> int:
 class ChiakiSession:
     """Manages chiaki-bridge (libchiaki) subprocess, A/V decoding, and gamepad input."""
 
-    def __init__(self) -> None:
+    def __init__(self, psn_token: str = "", psn_account_id: str = "") -> None:
         self.proc: asyncio.subprocess.Process | None = None
-        self.psn_token = os.getenv("PSN_OAUTH_TOKEN", "").strip()
-        self.psn_refresh_token = os.getenv("PSN_REFRESH_TOKEN", "").strip()
-        self.psn_account_id = os.getenv("PSN_ACCOUNT_ID", "").strip()
+        self.psn_token = psn_token.strip() or os.getenv("PSN_OAUTH_TOKEN", "").strip()
+        self.psn_refresh_token = "" if psn_token else os.getenv("PSN_REFRESH_TOKEN", "").strip()
+        self.psn_account_id = psn_account_id.strip() or os.getenv("PSN_ACCOUNT_ID", "").strip()
+        self._explicit_psn = bool(psn_token.strip() and psn_account_id.strip())
         self.ps5_host = os.getenv("PS5_HOST", "").strip()
         self.regist_key = os.getenv("PS5_REGIST_KEY", "").strip()
         self.wakeup_key = os.getenv("PS5_WAKEUP_KEY", "").strip()
@@ -225,11 +360,12 @@ class ChiakiSession:
 
         child_env = os.environ.copy()
         if has_psn:
-            fresh_token = await ensure_psn_access_token()
+            fresh_token = self.psn_token if self._explicit_psn else await ensure_psn_access_token()
             if not fresh_token:
                 log.warning("PSN access token unavailable after refresh")
                 return
             child_env["PSN_OAUTH_TOKEN"] = fresh_token
+            child_env["PSN_ACCOUNT_ID"] = self.psn_account_id
 
         if not has_psn and has_local:
             chiaki_cli = shutil.which("chiaki") or shutil.which("chiaki-cli")
@@ -473,6 +609,87 @@ async def handle_ice_config(_: web.Request) -> web.Response:
     return web.json_response({"iceServers": build_ice_servers()})
 
 
+async def handle_psn_link(request: web.Request) -> web.Response:
+    sb_url, sb_key = _supabase_cfg()
+    if not sb_url or not sb_key:
+        return web.json_response({"error": "Supabase is not configured"}, status=500)
+
+    auth_hdr = request.headers.get("Authorization", "")
+    if not auth_hdr.startswith("Bearer "):
+        return web.json_response({"error": "Missing Bearer token"}, status=401)
+    user_jwt = auth_hdr[7:].strip()
+    if not user_jwt:
+        return web.json_response({"error": "Empty Bearer token"}, status=401)
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+    console_id = str(payload.get("console_id") or "").strip()
+    redirect_url = str(payload.get("redirect_url") or "").strip()
+    if not console_id or not redirect_url:
+        return web.json_response({"error": "Missing console_id or redirect_url"}, status=400)
+
+    code = (parse_qs(urlparse(redirect_url).query).get("code") or [""])[0].strip()
+    if not code:
+        return web.json_response({"error": "Missing code in redirect_url"}, status=400)
+
+    async with ClientSession(timeout=ClientTimeout(total=15)) as http:
+        # 1. Verify Supabase user JWT
+        user_headers = {"apikey": sb_key, "Authorization": f"Bearer {user_jwt}"}
+        async with http.get(f"{sb_url}/auth/v1/user", headers=user_headers) as resp:
+            if resp.status != 200:
+                return web.json_response({"error": "Invalid Supabase user token"}, status=401)
+            user_data = await resp.json()
+        user_id = str(user_data.get("id") or "").strip()
+        if not user_id:
+            return web.json_response({"error": "Supabase user id missing"}, status=401)
+
+        # 2. Verify console ownership
+        console_q = f"{sb_url}/rest/v1/consoles?id=eq.{quote(console_id)}&select=id,host_user_id"
+        async with http.get(console_q, headers=_supabase_headers(sb_key)) as resp:
+            if resp.status != 200:
+                return web.json_response({"error": "Failed to query consoles"}, status=502)
+            rows = await resp.json()
+        if not rows:
+            return web.json_response({"error": "Console not found"}, status=404)
+        if str(rows[0].get("host_user_id") or "") != user_id:
+            return web.json_response({"error": "Forbidden: not console owner"}, status=403)
+
+    # 3. Exchange Sony OAuth code for tokens & account_id
+    access_token, refresh_token, expires_in, psn_account_id = await _sony_exchange_code(code)
+
+    # 4. Upsert into public.console_psn_tokens & mark console psn_linked = true
+    async with ClientSession(timeout=ClientTimeout(total=15)) as http:
+        upsert_url = f"{sb_url}/rest/v1/console_psn_tokens?on_conflict=console_id"
+        upsert_body = {
+            "console_id": console_id,
+            "psn_access_token": access_token,
+            "psn_refresh_token": refresh_token,
+            "psn_account_id": psn_account_id,
+            "expires_at": _iso_utc(time.time() + expires_in),
+        }
+        async with http.post(
+            upsert_url,
+            headers=_supabase_headers(sb_key, {"Prefer": "resolution=merge-duplicates,return=minimal"}),
+            json=upsert_body,
+        ) as resp:
+            if resp.status >= 400:
+                return web.json_response({"error": f"Failed to store PSN tokens ({resp.status})"}, status=502)
+
+        patch_url = f"{sb_url}/rest/v1/consoles?id=eq.{quote(console_id)}"
+        async with http.patch(
+            patch_url,
+            headers=_supabase_headers(sb_key, {"Prefer": "return=minimal"}),
+            json={"psn_linked": True},
+        ) as resp:
+            if resp.status >= 400:
+                return web.json_response({"error": f"Failed to update console status ({resp.status})"}, status=502)
+
+    return web.json_response({"ok": True})
+
+
 async def handle_offer(request: web.Request) -> web.Response:
     try:
         payload = await request.json()
@@ -484,11 +701,17 @@ async def handle_offer(request: web.Request) -> web.Response:
     if not isinstance(sdp, str) or sdp_type != "offer":
         return web.json_response({"error": "Missing sdp or type='offer'"}, status=400)
 
+    console_id = str(payload.get("console_id") or request.query.get("console_id") or "").strip()
+    psn_token = ""
+    psn_account_id = ""
+    if console_id:
+        psn_token, psn_account_id = await resolve_console_psn_credentials(console_id)
+
     ice_servers = to_rtc_ice_servers(build_ice_servers())
     pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=ice_servers))
     PEER_CONNECTIONS.add(pc)
 
-    session = ChiakiSession()
+    session = ChiakiSession(psn_token=psn_token, psn_account_id=psn_account_id)
     await session.start()
 
     async def cleanup() -> None:
@@ -543,6 +766,7 @@ def create_app() -> web.Application:
     app = web.Application(middlewares=[cors_middleware])
     app.router.add_get("/health", handle_health)
     app.router.add_get("/ice-config", handle_ice_config)
+    app.router.add_post("/psn/link", handle_psn_link)
     app.router.add_post("/offer", handle_offer)
     app.on_shutdown.append(on_shutdown)
     return app
