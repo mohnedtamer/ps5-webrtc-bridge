@@ -9,8 +9,10 @@
   const stage = document.getElementById("stage");
   const video = document.getElementById("remoteVideo");
   const startBtn = document.getElementById("startBtn");
+  const sessionStatusText = document.getElementById("sessionStatusText");
   const sessionBtn = document.getElementById("sessionBtn");
   const muteBtn = document.getElementById("muteBtn");
+  const autoplayAudioBtn = document.getElementById("autoplayAudioBtn");
   const fullscreenBtn = document.getElementById("fullscreenBtn");
   const fsEnterIcon = fullscreenBtn.querySelector(".icon-fs-enter");
   const fsExitIcon = fullscreenBtn.querySelector(".icon-fs-exit");
@@ -26,7 +28,40 @@
 
   let pc = null;
   let hudTimer = null;
+  let bookingTimer = null;
+  let endTimer = null;
   let videoNativeFs = false;
+
+  function parseBookingTime(raw) {
+    if (raw == null || raw === "") return null;
+    const str = String(raw).trim();
+    if (/^\d+$/.test(str)) {
+      const n = Number(str);
+      return str.length <= 10 ? n * 1000 : n;
+    }
+    const ms = Date.parse(str);
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  function getBookingWindow() {
+    const params = new URLSearchParams(window.location.search);
+    const startRaw = params.get("start") || params.get("session_start") || cfg.SESSION_START;
+    const endRaw = params.get("end") || params.get("session_end") || cfg.SESSION_END;
+    return {
+      start: parseBookingTime(startRaw),
+      end: parseBookingTime(endRaw),
+    };
+  }
+
+  function formatClock(ms) {
+    return new Intl.DateTimeFormat("ar", { hour: "2-digit", minute: "2-digit" }).format(ms);
+  }
+
+  function setIdleStatus(text, showRetryBtn) {
+    sessionStatusText.textContent = text || "";
+    sessionStatusText.hidden = !text;
+    startBtn.hidden = !showRetryBtn;
+  }
 
   function isFullscreen() {
     return Boolean(
@@ -124,13 +159,14 @@
     connBadge.dataset.state = state;
     connLabel.textContent = label;
     const active = state === "connecting" || state === "connected";
-    setBtnLabel(sessionBtn, active ? "إنهاء الجلسة" : "بدء الجلسة");
+    setBtnLabel(sessionBtn, active ? "إنهاء الجلسة" : "إعادة الاتصال");
     sessionBtn.classList.toggle("connected", active);
   }
 
   function syncMuteBtn() {
     setBtnLabel(muteBtn, video.muted ? "تشغيل الصوت" : "كتم الصوت");
     muteBtn.classList.toggle("active", video.muted);
+    if (!video.muted) autoplayAudioBtn.hidden = true;
   }
 
   function revealHud() {
@@ -177,9 +213,10 @@
     });
   }
 
-  function disconnect() {
+  function disconnect(manual = false) {
     clearTimeout(hudTimer);
     stage.classList.remove("hud-hidden", "has-stream");
+    autoplayAudioBtn.hidden = true;
     if (window.PX_GAMEPAD) window.PX_GAMEPAD.setDataChannel(null);
     if (pc) {
       pc.close();
@@ -187,11 +224,26 @@
     }
     video.srcObject = null;
     setState("disconnected", "غير متصل");
+    if (manual) {
+      setIdleStatus("تم إنهاء الجلسة", true);
+    }
   }
 
   async function connect() {
+    const { start, end } = getBookingWindow();
+    const now = Date.now();
+    if (start && now < start) {
+      evaluateBooking();
+      return;
+    }
+    if (end && now >= end) {
+      evaluateBooking();
+      return;
+    }
+
     showError("");
     setState("connecting", "جاري الاتصال");
+    setIdleStatus("جاري الاتصال بالبث", false);
 
     try {
       const iceServers = await fetchIceServers();
@@ -215,9 +267,10 @@
         try {
           await video.play();
         } catch (_) {
-          // Safari blocks unmuted autoplay without gesture; mute briefly so video starts
+          // Safari/Chrome blocks unmuted autoplay without gesture; mute to start video and surface audio prompt
           video.muted = true;
           syncMuteBtn();
+          autoplayAudioBtn.hidden = false;
           video.play().catch(() => {});
         }
       };
@@ -231,6 +284,7 @@
         } else if (s === "failed" || s === "disconnected" || s === "closed") {
           if (s === "failed") showError("فشل اتصال WebRTC");
           disconnect();
+          setIdleStatus("انقطع الاتصال", true);
         }
       };
 
@@ -254,17 +308,60 @@
       showError(err && err.message ? err.message : "تعذر الاتصال");
       disconnect();
       setState("error", "خطأ");
+      setIdleStatus("تعذر الاتصال بالبث", true);
     }
+  }
+
+  function evaluateBooking() {
+    clearTimeout(bookingTimer);
+    clearTimeout(endTimer);
+
+    const { start, end } = getBookingWindow();
+    const now = Date.now();
+
+    if (end && now >= end) {
+      disconnect();
+      sessionBtn.disabled = true;
+      setIdleStatus("انتهى وقت الجلسة", false);
+      return;
+    }
+
+    sessionBtn.disabled = false;
+
+    if (start && now < start) {
+      setState("disconnected", "في الانتظار");
+      setIdleStatus(`تبدأ الجلسة الساعة ${formatClock(start)}`, false);
+      bookingTimer = setTimeout(evaluateBooking, Math.min(start - now, 2147483647));
+      return;
+    }
+
+    if (end && now < end) {
+      endTimer = setTimeout(evaluateBooking, Math.min(end - now, 2147483647));
+    }
+
+    if (!pc) connect();
   }
 
   // Events
   startBtn.addEventListener("click", connect);
-  sessionBtn.addEventListener("click", () => (pc ? disconnect() : connect()));
+  sessionBtn.addEventListener("click", () => (pc ? disconnect(true) : connect()));
+
+  function unmuteFromGesture() {
+    video.muted = false;
+    syncMuteBtn();
+    video.play().catch(() => {});
+    revealHud();
+  }
+
+  autoplayAudioBtn.addEventListener("click", unmuteFromGesture);
 
   muteBtn.addEventListener("click", () => {
-    video.muted = !video.muted;
+    if (video.muted) {
+      unmuteFromGesture();
+      return;
+    }
+    video.muted = true;
     syncMuteBtn();
-    if (!video.muted) video.play().catch(() => {});
     revealHud();
   });
 
@@ -348,4 +445,5 @@
   syncMuteBtn();
   syncFullscreenUi();
   applyDisplayMode("fit");
+  evaluateBooking();
 })();

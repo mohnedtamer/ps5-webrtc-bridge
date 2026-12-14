@@ -7,6 +7,10 @@ window.PX_CONFIG = {
   ICE_CONFIG_PATH: "/ice-config", // GET
   OFFER_PATH: "/offer",           // POST
 
+  // Optional booking window (ISO string or epoch ms; empty = active immediately)
+  SESSION_START: "",
+  SESSION_END: "",
+
   // Gamepad analog stick deadzone (0.0 - 0.5)
   GAMEPAD_DEADZONE: 0.08,
 };

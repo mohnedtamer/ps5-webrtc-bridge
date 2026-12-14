@@ -139,6 +139,18 @@ html.is-fullscreen-fallback body > :not(#stage) {
   background: var(--accent);
 }
 
+.session-status {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.session-status[hidden],
+.btn-primary[hidden] {
+  display: none;
+}
+
 /* شريط التحكم العائم */
 .hud {
   position: fixed;
@@ -382,6 +394,35 @@ input:focus-visible {
 .zoom-wrap input[type="range"] {
   width: 100%;
   accent-color: var(--accent);
+}
+
+.audio-prompt {
+  position: fixed;
+  bottom: max(20px, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 16;
+  height: 44px;
+  padding: 0 20px;
+  border-radius: 8px;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #000000;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.audio-prompt .btn-icon {
+  color: #000000;
+}
+
+.audio-prompt:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.audio-prompt[hidden] {
+  display: none;
 }
 
 .error-toast {
