@@ -112,6 +112,8 @@ class ChiakiSession:
 
     def __init__(self) -> None:
         self.proc: asyncio.subprocess.Process | None = None
+        self.psn_token = os.getenv("PSN_OAUTH_TOKEN", "").strip()
+        self.psn_account_id = os.getenv("PSN_ACCOUNT_ID", "").strip()
         self.ps5_host = os.getenv("PS5_HOST", "").strip()
         self.regist_key = os.getenv("PS5_REGIST_KEY", "").strip()
         self.wakeup_key = os.getenv("PS5_WAKEUP_KEY", "").strip()
@@ -126,28 +128,31 @@ class ChiakiSession:
 
     async def start(self) -> None:
         bridge_bin = shutil.which("chiaki-bridge")
-        if not bridge_bin or not self.ps5_host or not self.regist_key:
-            log.info("chiaki-bridge standby (missing binary, PS5_HOST, or PS5_REGIST_KEY)")
+        has_psn = bool(self.psn_token and self.psn_account_id)
+        has_local = bool(self.ps5_host and self.regist_key)
+        if not bridge_bin or (not has_psn and not has_local):
+            log.info("chiaki-bridge standby (set PSN_OAUTH_TOKEN+PSN_ACCOUNT_ID or PS5_HOST+PS5_REGIST_KEY)")
             return
 
-        chiaki_cli = shutil.which("chiaki") or shutil.which("chiaki-cli")
-        wake_key = self.wakeup_key or self.regist_key
-        if chiaki_cli and wake_key:
-            try:
-                wake = await asyncio.create_subprocess_exec(
-                    chiaki_cli,
-                    "wakeup",
-                    "-5",
-                    "-r",
-                    wake_key[:8],
-                    "-h",
-                    self.ps5_host,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await asyncio.wait_for(wake.wait(), timeout=3.0)
-            except Exception as exc:
-                log.warning("chiaki wakeup skipped: %s", exc)
+        if not has_psn and has_local:
+            chiaki_cli = shutil.which("chiaki") or shutil.which("chiaki-cli")
+            wake_key = self.wakeup_key or self.regist_key
+            if chiaki_cli and wake_key:
+                try:
+                    wake = await asyncio.create_subprocess_exec(
+                        chiaki_cli,
+                        "wakeup",
+                        "-5",
+                        "-r",
+                        wake_key[:8],
+                        "-h",
+                        self.ps5_host,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await asyncio.wait_for(wake.wait(), timeout=3.0)
+                except Exception as exc:
+                    log.warning("chiaki wakeup skipped: %s", exc)
 
         try:
             self.proc = await asyncio.create_subprocess_exec(

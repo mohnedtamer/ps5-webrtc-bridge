@@ -2,6 +2,7 @@
 #include <chiaki/common.h>
 #include <chiaki/controller.h>
 #include <chiaki/log.h>
+#include <chiaki/remote/holepunch.h>
 #include <chiaki/session.h>
 
 #include <poll.h>
@@ -130,14 +131,87 @@ static void *stdin_controller_loop(void *arg)
     return NULL;
 }
 
+static bool decode_bytes_b64_or_hex(const char *src, uint8_t *dst, size_t dst_len)
+{
+    if (!src || !*src) return false;
+    size_t slen = strlen(src);
+    if (slen == dst_len * 2) {
+        for (size_t i = 0; i < dst_len; i++) {
+            unsigned int byte = 0;
+            if (sscanf(src + (i * 2), "%2x", &byte) != 1) return false;
+            dst[i] = (uint8_t)byte;
+        }
+        return true;
+    }
+    size_t out_sz = dst_len;
+    return chiaki_base64_decode(src, slen, dst, &out_sz) == CHIAKI_ERR_SUCCESS && out_sz == dst_len;
+}
+
+static ChiakiHolepunchSession setup_psn_holepunch(
+    const char *psn_token,
+    const char *device_name,
+    ChiakiLog *log)
+{
+    ChiakiHolepunchDeviceInfo *devices = NULL;
+    size_t device_count = 0;
+    ChiakiErrorCode err = chiaki_holepunch_list_devices(
+        psn_token, CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5, &devices, &device_count, log);
+    if (err != CHIAKI_ERR_SUCCESS || !devices || device_count == 0) {
+        fprintf(stderr, "[chiaki-bridge] PSN list_devices failed: %s (count=%zu)\n",
+                chiaki_error_string(err), device_count);
+        if (devices) chiaki_holepunch_free_device_list(&devices);
+        return NULL;
+    }
+
+    size_t chosen = 0;
+    for (size_t i = 0; i < device_count; i++) {
+        if (device_name && *device_name && strcmp(devices[i].device_name, device_name) == 0) {
+            chosen = i;
+            break;
+        }
+        if (devices[i].remoteplay_enabled) {
+            chosen = i;
+            if (!device_name || !*device_name) break;
+        }
+    }
+
+    uint8_t device_uid[32];
+    memcpy(device_uid, devices[chosen].device_uid, sizeof(device_uid));
+    fprintf(stderr, "[chiaki-bridge] PSN selected console: %s\n", devices[chosen].device_name);
+    chiaki_holepunch_free_device_list(&devices);
+
+    ChiakiHolepunchSession hp = chiaki_holepunch_session_init(psn_token, log);
+    if (!hp) {
+        fprintf(stderr, "[chiaki-bridge] chiaki_holepunch_session_init failed\n");
+        return NULL;
+    }
+
+    if ((err = chiaki_holepunch_session_create(hp)) != CHIAKI_ERR_SUCCESS ||
+        (err = holepunch_session_create_offer(hp)) != CHIAKI_ERR_SUCCESS ||
+        (err = chiaki_holepunch_session_start(hp, device_uid, CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5)) != CHIAKI_ERR_SUCCESS ||
+        (err = chiaki_holepunch_session_punch_hole(hp, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL)) != CHIAKI_ERR_SUCCESS) {
+        fprintf(stderr, "[chiaki-bridge] PSN holepunch setup failed: %s\n", chiaki_error_string(err));
+        chiaki_holepunch_session_fini(hp);
+        return NULL;
+    }
+
+    return hp;
+}
+
 int main(void)
 {
+    const char *psn_token = getenv("PSN_OAUTH_TOKEN");
+    const char *psn_account_id = getenv("PSN_ACCOUNT_ID");
+    const char *psn_device_name = getenv("PSN_DEVICE_NAME");
     const char *host = getenv("PS5_HOST");
     const char *regist_key = getenv("PS5_REGIST_KEY");
     const char *morning_b64 = getenv("PS5_MORNING");
 
-    if (!host || !*host || !regist_key || !*regist_key) {
-        fprintf(stderr, "[chiaki-bridge] PS5_HOST and PS5_REGIST_KEY are required\n");
+    bool use_psn = (psn_token && *psn_token && psn_account_id && *psn_account_id);
+    bool use_local = (host && *host && regist_key && *regist_key);
+
+    if (!use_psn && !use_local) {
+        fprintf(stderr, "[chiaki-bridge] set PSN_OAUTH_TOKEN + PSN_ACCOUNT_ID (or PS5_HOST + PS5_REGIST_KEY)\n");
         return 2;
     }
 
@@ -155,17 +229,28 @@ int main(void)
     ChiakiConnectInfo info;
     memset(&info, 0, sizeof(info));
     info.ps5 = true;
-    info.host = host;
 
-    size_t rlen = strlen(regist_key);
-    if (rlen > CHIAKI_SESSION_AUTH_SIZE) {
-        rlen = CHIAKI_SESSION_AUTH_SIZE;
+    if (use_psn) {
+        if (!decode_bytes_b64_or_hex(psn_account_id, info.psn_account_id, sizeof(info.psn_account_id))) {
+            fprintf(stderr, "[chiaki-bridge] invalid PSN_ACCOUNT_ID format\n");
+            return 2;
+        }
+        info.holepunch_session = setup_psn_holepunch(psn_token, psn_device_name, &log);
+        if (!info.holepunch_session) {
+            return 1;
+        }
+    } else {
+        info.host = host;
     }
-    memcpy(info.regist_key, regist_key, rlen);
+
+    if (regist_key && *regist_key) {
+        size_t rlen = strlen(regist_key);
+        if (rlen > CHIAKI_SESSION_AUTH_SIZE) rlen = CHIAKI_SESSION_AUTH_SIZE;
+        memcpy(info.regist_key, regist_key, rlen);
+    }
 
     if (morning_b64 && *morning_b64) {
-        size_t out_sz = sizeof(info.morning);
-        chiaki_base64_decode(morning_b64, strlen(morning_b64), info.morning, &out_sz);
+        decode_bytes_b64_or_hex(morning_b64, info.morning, sizeof(info.morning));
     }
 
     chiaki_connect_video_profile_preset(
