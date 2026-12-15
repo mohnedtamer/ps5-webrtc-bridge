@@ -186,6 +186,79 @@ def _supabase_headers(service_key: str, extra: dict[str, str] | None = None) -> 
     return h
 
 
+def _json_error(exc_cls: type[web.HTTPException], message: str) -> web.HTTPException:
+    return exc_cls(text=json.dumps({"error": message}), content_type="application/json")
+
+
+def _require_supabase_cfg() -> tuple[str, str]:
+    sb_url, sb_key = _supabase_cfg()
+    if not sb_url or not sb_key:
+        raise _json_error(web.HTTPInternalServerError, "Supabase is not configured")
+    return sb_url, sb_key
+
+
+def _extract_bearer_jwt(request: web.Request) -> str:
+    auth_hdr = request.headers.get("Authorization", "")
+    if not auth_hdr.startswith("Bearer "):
+        raise _json_error(web.HTTPUnauthorized, "Missing Bearer token")
+    user_jwt = auth_hdr[7:].strip()
+    if not user_jwt:
+        raise _json_error(web.HTTPUnauthorized, "Empty Bearer token")
+    return user_jwt
+
+
+async def _verify_supabase_user(http: ClientSession, sb_url: str, sb_key: str, user_jwt: str) -> str:
+    user_headers = {"apikey": sb_key, "Authorization": f"Bearer {user_jwt}"}
+    async with http.get(f"{sb_url}/auth/v1/user", headers=user_headers) as resp:
+        if resp.status != 200:
+            raise _json_error(web.HTTPUnauthorized, "Invalid Supabase user token")
+        user_data = await resp.json()
+    user_id = str(user_data.get("id") or "").strip()
+    if not user_id:
+        raise _json_error(web.HTTPUnauthorized, "Supabase user id missing")
+    return user_id
+
+
+async def _authorize_console_stream(
+    http: ClientSession, sb_url: str, sb_key: str, user_id: str, console_id: str
+) -> None:
+    safe_cid = quote(console_id, safe="")
+    safe_uid = quote(user_id, safe="")
+
+    # Allow console owner (host_user_id) to test their own console
+    console_q = f"{sb_url}/rest/v1/consoles?id=eq.{safe_cid}&select=id,host_user_id&limit=1"
+    async with http.get(console_q, headers=_supabase_headers(sb_key)) as resp:
+        if resp.status == 400:
+            raise _json_error(web.HTTPBadRequest, "Invalid console_id")
+        if resp.status != 200:
+            raise _json_error(web.HTTPBadGateway, "Failed to query consoles")
+        console_rows = await resp.json()
+
+    if console_rows and str(console_rows[0].get("host_user_id") or "") == user_id:
+        return
+
+    # Otherwise require an active booking for this user on this console right now
+    now_iso = quote(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), safe="")
+    booking_q = (
+        f"{sb_url}/rest/v1/bookings"
+        f"?user_id=eq.{safe_uid}"
+        f"&console_id=eq.{safe_cid}"
+        f"&status=eq.active"
+        f"&start_at=lte.{now_iso}"
+        f"&expires_at=gt.{now_iso}"
+        f"&select=id&limit=1"
+    )
+    async with http.get(booking_q, headers=_supabase_headers(sb_key)) as resp:
+        if resp.status == 400:
+            raise _json_error(web.HTTPBadRequest, "Invalid console_id")
+        if resp.status != 200:
+            raise _json_error(web.HTTPBadGateway, "Failed to query bookings")
+        booking_rows = await resp.json()
+
+    if not booking_rows:
+        raise _json_error(web.HTTPForbidden, "Forbidden: active booking or console ownership required")
+
+
 async def resolve_console_psn_credentials(console_id: str) -> tuple[str, str]:
     """Fetch & refresh PSN credentials for a specific console_id from Supabase."""
     sb_url, sb_key = _supabase_cfg()
@@ -610,20 +683,14 @@ async def handle_ice_config(_: web.Request) -> web.Response:
 
 
 async def handle_psn_link(request: web.Request) -> web.Response:
-    sb_url, sb_key = _supabase_cfg()
-    if not sb_url or not sb_key:
-        return web.json_response({"error": "Supabase is not configured"}, status=500)
-
-    auth_hdr = request.headers.get("Authorization", "")
-    if not auth_hdr.startswith("Bearer "):
-        return web.json_response({"error": "Missing Bearer token"}, status=401)
-    user_jwt = auth_hdr[7:].strip()
-    if not user_jwt:
-        return web.json_response({"error": "Empty Bearer token"}, status=401)
+    sb_url, sb_key = _require_supabase_cfg()
+    user_jwt = _extract_bearer_jwt(request)
 
     try:
         payload = await request.json()
     except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    if not isinstance(payload, dict):
         return web.json_response({"error": "Invalid JSON body"}, status=400)
 
     console_id = str(payload.get("console_id") or "").strip()
@@ -637,17 +704,10 @@ async def handle_psn_link(request: web.Request) -> web.Response:
 
     async with ClientSession(timeout=ClientTimeout(total=15)) as http:
         # 1. Verify Supabase user JWT
-        user_headers = {"apikey": sb_key, "Authorization": f"Bearer {user_jwt}"}
-        async with http.get(f"{sb_url}/auth/v1/user", headers=user_headers) as resp:
-            if resp.status != 200:
-                return web.json_response({"error": "Invalid Supabase user token"}, status=401)
-            user_data = await resp.json()
-        user_id = str(user_data.get("id") or "").strip()
-        if not user_id:
-            return web.json_response({"error": "Supabase user id missing"}, status=401)
+        user_id = await _verify_supabase_user(http, sb_url, sb_key, user_jwt)
 
         # 2. Verify console ownership
-        console_q = f"{sb_url}/rest/v1/consoles?id=eq.{quote(console_id)}&select=id,host_user_id"
+        console_q = f"{sb_url}/rest/v1/consoles?id=eq.{quote(console_id, safe='')}&select=id,host_user_id"
         async with http.get(console_q, headers=_supabase_headers(sb_key)) as resp:
             if resp.status != 200:
                 return web.json_response({"error": "Failed to query consoles"}, status=502)
@@ -691,21 +751,31 @@ async def handle_psn_link(request: web.Request) -> web.Response:
 
 
 async def handle_offer(request: web.Request) -> web.Response:
-    try:
-        payload = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    sb_url, sb_key = _require_supabase_cfg()
+    user_jwt = _extract_bearer_jwt(request)
 
-    sdp = payload.get("sdp")
-    sdp_type = payload.get("type")
-    if not isinstance(sdp, str) or sdp_type != "offer":
-        return web.json_response({"error": "Missing sdp or type='offer'"}, status=400)
+    async with ClientSession(timeout=ClientTimeout(total=15)) as http:
+        user_id = await _verify_supabase_user(http, sb_url, sb_key, user_jwt)
 
-    console_id = str(payload.get("console_id") or request.query.get("console_id") or "").strip()
-    psn_token = ""
-    psn_account_id = ""
-    if console_id:
-        psn_token, psn_account_id = await resolve_console_psn_credentials(console_id)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        sdp = payload.get("sdp")
+        sdp_type = payload.get("type")
+        if not isinstance(sdp, str) or sdp_type != "offer":
+            return web.json_response({"error": "Missing sdp or type='offer'"}, status=400)
+
+        console_id = str(payload.get("console_id") or request.query.get("console_id") or "").strip()
+        if not console_id:
+            return web.json_response({"error": "Missing console_id"}, status=400)
+
+        await _authorize_console_stream(http, sb_url, sb_key, user_id, console_id)
+
+    psn_token, psn_account_id = await resolve_console_psn_credentials(console_id)
 
     ice_servers = to_rtc_ice_servers(build_ice_servers())
     pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=ice_servers))
