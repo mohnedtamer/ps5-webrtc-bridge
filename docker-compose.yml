@@ -1,6 +1,8 @@
 services:
   webrtc-bridge:
-    build: ./app
+    build:
+      context: .
+      dockerfile: app/Dockerfile
     container_name: ps5-webrtc-bridge
     restart: unless-stopped
     network_mode: host

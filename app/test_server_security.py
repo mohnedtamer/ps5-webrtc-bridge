@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import sys
@@ -11,6 +12,9 @@ from pathlib import Path
 
 
 def _install_stubs() -> None:
+    if all(importlib.util.find_spec(m) is not None for m in ("aiohttp", "aiortc", "av")):
+        return
+
     class FakeHTTPException(Exception):
         def __init__(self, text: str = "", content_type: str = "", status: int = 500) -> None:
             super().__init__(text)
@@ -20,9 +24,10 @@ def _install_stubs() -> None:
             self.headers: dict[str, str] = {}
 
     class FakeResponse:
-        def __init__(self, status: int = 200, text: str = "", content_type: str = "") -> None:
+        def __init__(self, status: int = 200, text: str = "", content_type: str = "", body: bytes | None = None) -> None:
             self.status = status
-            self.text = text
+            self.text = text if body is None else body.decode("utf-8", errors="replace")
+            self.body = body
             self.content_type = content_type
             self.headers: dict[str, str] = {}
 
@@ -38,7 +43,9 @@ def _install_stubs() -> None:
     web.Response = FakeResponse
     web.StreamResponse = FakeResponse
     web.middleware = lambda fn: fn
-    web.json_response = lambda data, status=200: FakeResponse(status=status, text=json.dumps(data), content_type="application/json")
+    web.json_response = lambda data, status=200: FakeResponse(
+        status=status, text=json.dumps(data), content_type="application/json"
+    )
 
     class FakeRouter:
         def __init__(self) -> None:
@@ -54,28 +61,55 @@ def _install_stubs() -> None:
         def __init__(self, middlewares=None) -> None:
             self.middlewares = middlewares or []
             self.router = FakeRouter()
+            self.on_startup: list = []
             self.on_shutdown: list = []
 
     web.Application = FakeApplication
 
+    class FakeClientSession:
+        def __init__(self, **_kwargs) -> None:
+            self.closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
     aiohttp = types.ModuleType("aiohttp")
-    aiohttp.ClientSession = object
+    aiohttp.ClientError = Exception
+    aiohttp.ClientSession = FakeClientSession
     aiohttp.ClientTimeout = lambda **_: None
     aiohttp.web = web
 
+    class FakeMediaStreamTrack:
+        def __init__(self) -> None:
+            self.readyState = "live"
+
+    class FakeMediaStreamError(Exception):
+        pass
+
     aiortc = types.ModuleType("aiortc")
-    aiortc.MediaStreamTrack = object
+    aiortc.MediaStreamTrack = FakeMediaStreamTrack
     aiortc.RTCConfiguration = lambda **kw: kw
     aiortc.RTCIceServer = lambda **kw: kw
     aiortc.RTCSessionDescription = lambda **kw: types.SimpleNamespace(**kw)
 
+    aiortc_mediastreams = types.ModuleType("aiortc.mediastreams")
+    aiortc_mediastreams.MediaStreamError = FakeMediaStreamError
+
     class FakePC:
+        default_answer_sdp = (
+            "v=0\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "a=rtpmap:96 H264/90000\r\n"
+            "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\r\n"
+        )
+
         def __init__(self, configuration=None) -> None:
             self.configuration = configuration
             self.iceGatheringState = "complete"
             self.connectionState = "new"
             self.closed = False
-            self.localDescription = types.SimpleNamespace(sdp="v=0\r\n", type="answer")
+            self.localDescription = types.SimpleNamespace(sdp=self.default_answer_sdp, type="answer")
             self._handlers: dict[str, list] = {}
 
         def on(self, event: str):
@@ -84,6 +118,9 @@ def _install_stubs() -> None:
                 return fn
             return deco
 
+        def getTransceivers(self):
+            return []
+
         async def setRemoteDescription(self, _desc) -> None:
             pass
 
@@ -91,10 +128,10 @@ def _install_stubs() -> None:
             pass
 
         async def createAnswer(self):
-            return self.localDescription
+            return types.SimpleNamespace(sdp=self.default_answer_sdp, type="answer")
 
-        async def setLocalDescription(self, _desc) -> None:
-            pass
+        async def setLocalDescription(self, desc) -> None:
+            self.localDescription = desc
 
         async def close(self) -> None:
             self.closed = True
@@ -120,6 +157,16 @@ def _install_stubs() -> None:
             uv_sz = (width // 2) * (height // 2)
             self.planes = [FakePlane(y_sz), FakePlane(uv_sz), FakePlane(uv_sz)]
 
+    class FakeAudioFrame:
+        def __init__(self, format: str = "s16", layout: str = "stereo", samples: int = 960) -> None:
+            self.format = format
+            self.layout = layout
+            self.samples = samples
+            self.sample_rate = 48000
+            self.pts = 0
+            self.time_base = None
+            self.planes = [FakePlane(samples * 4)]
+
     class FakePacket:
         def __init__(self, data: bytes = b"") -> None:
             self.data = bytes(data)
@@ -131,7 +178,7 @@ def _install_stubs() -> None:
             return self.data
 
     av = types.ModuleType("av")
-    av.AudioFrame = object
+    av.AudioFrame = FakeAudioFrame
     av.AudioResampler = lambda **_: None
     av.CodecContext = types.SimpleNamespace(create=lambda *_: types.SimpleNamespace(decode=lambda _p: []))
     av.Packet = FakePacket
@@ -140,6 +187,7 @@ def _install_stubs() -> None:
     sys.modules["aiohttp"] = aiohttp
     sys.modules["aiohttp.web"] = web
     sys.modules["aiortc"] = aiortc
+    sys.modules["aiortc.mediastreams"] = aiortc_mediastreams
     sys.modules["av"] = av
 
 
@@ -171,14 +219,30 @@ class FakeRequest(dict):
 
 class ServerSecurityTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._env_backup = os.environ.copy()
         os.environ["STREAM_BRIDGE_SECRET"] = "test-secret-key"
         os.environ["ENV"] = "test"
-        os.environ.pop("ALLOWED_ORIGINS", None)
-        os.environ.pop("TURN_SECRET", None)
+        for k in (
+            "ALLOWED_ORIGINS",
+            "TURN_SECRET",
+            "SUPABASE_URL",
+            "SUPABASE_SERVICE_ROLE_KEY",
+            "PSN_OAUTH_TOKEN",
+            "PSN_REFRESH_TOKEN",
+            "PSN_ACCOUNT_ID",
+            "PS5_HOST",
+            "PS5_REGIST_KEY",
+        ):
+            os.environ.pop(k, None)
         server.ACTIVE_BY_BOOKING.clear()
         server.ACTIVE_BY_CONSOLE.clear()
         server.PEER_CONNECTIONS.clear()
         server.REVOKED_BOOKINGS.clear()
+        server.REVOKED_CONSOLES.clear()
+
+    def tearDown(self) -> None:
+        os.environ.clear()
+        os.environ.update(self._env_backup)
 
     def test_fail_fast_in_production_without_secret(self) -> None:
         os.environ["ENV"] = "production"
@@ -198,23 +262,27 @@ class ServerSecurityTests(unittest.TestCase):
         tok = _make_hs256_jwt(claims, "test-secret-key")
         self.assertEqual(server.verify_stream_token(tok, "test-secret-key", now=now)["bookingId"], "b1")
 
-        # Wrong secret
         with self.assertRaises(server.web.HTTPUnauthorized):
             server.verify_stream_token(tok, "wrong-secret", now=now)
 
-        # Expired
         with self.assertRaises(server.web.HTTPUnauthorized):
             server.verify_stream_token(tok, "test-secret-key", now=now + 120)
 
-        # Wrong alg
         bad_alg = _make_hs256_jwt(claims, "test-secret-key", header={"alg": "none"})
         with self.assertRaises(server.web.HTTPUnauthorized):
             server.verify_stream_token(bad_alg, "test-secret-key", now=now)
 
-        # Missing claim
         missing = _make_hs256_jwt({"bookingId": "b1", "exp": now + 60}, "test-secret-key")
         with self.assertRaises(server.web.HTTPUnauthorized):
             server.verify_stream_token(missing, "test-secret-key", now=now)
+
+        # Reject NaN exp
+        b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+        h = b64(b'{"alg":"HS256","typ":"JWT"}')
+        p = b64(b'{"bookingId":"b1","consoleId":"c1","userId":"u1","jti":"j1","exp":NaN}')
+        sig = b64(hmac.new(b"test-secret-key", f"{h}.{p}".encode("ascii"), hashlib.sha256).digest())
+        with self.assertRaises(server.web.HTTPUnauthorized):
+            server.verify_stream_token(f"{h}.{p}.{sig}", "test-secret-key", now=now)
 
     def test_ice_config_ttl_capped(self) -> None:
         os.environ["TURN_URL"] = "turn:turn.pxraid.com:3478"
@@ -231,13 +299,29 @@ class ServerSecurityTests(unittest.TestCase):
         expiry_long = int(servers_long[1]["username"].split(":")[0])
         self.assertLessEqual(expiry_long - int(server.time.time()), 3600)
 
-    def test_cors_origins(self) -> None:
+    def test_cors_origins_and_middleware(self) -> None:
         self.assertEqual(server.get_allowed_origins(), {"https://pxraid.com"})
         os.environ["ALLOWED_ORIGINS"] = "http://localhost:3000, https://staging.pxraid.com/"
         self.assertEqual(
             server.get_allowed_origins(),
             {"https://pxraid.com", "http://localhost:3000", "https://staging.pxraid.com"},
         )
+
+        async def _run() -> None:
+            req_opt = FakeRequest("OPTIONS", "/offer", headers={"Origin": "https://pxraid.com"})
+            resp_opt = await server.cors_middleware(req_opt, lambda _r: None)
+            self.assertEqual(resp_opt.status, 204)
+            self.assertEqual(resp_opt.headers["Access-Control-Allow-Origin"], "https://pxraid.com")
+
+            async def boom(_r):
+                raise RuntimeError("boom")
+
+            req_err = FakeRequest("POST", "/offer", headers={"Origin": "https://pxraid.com"})
+            resp_err = await server.cors_middleware(req_err, boom)
+            self.assertEqual(resp_err.status, 500)
+            self.assertEqual(resp_err.headers["Access-Control-Allow-Origin"], "https://pxraid.com")
+
+        asyncio.run(_run())
 
     def test_offer_single_session_expiry_and_revoke(self) -> None:
         async def _run() -> None:
@@ -256,7 +340,6 @@ class ServerSecurityTests(unittest.TestCase):
                 now = server.time.time()
                 claims1 = {"bookingId": "b1", "consoleId": "c1", "userId": "u1", "exp": now + 60, "jti": "j1"}
 
-                # Mismatched body -> 403
                 req_mismatch = FakeRequest(
                     "POST",
                     "/offer",
@@ -266,7 +349,6 @@ class ServerSecurityTests(unittest.TestCase):
                 resp = await server.handle_offer(req_mismatch)
                 self.assertEqual(resp.status, 403)
 
-                # Valid offer -> 200
                 req_ok = FakeRequest(
                     "POST",
                     "/offer",
@@ -277,7 +359,6 @@ class ServerSecurityTests(unittest.TestCase):
                 self.assertEqual(resp1.status, 200)
                 first_pc = server.ACTIVE_BY_BOOKING["b1"].pc
 
-                # Different booking on same console -> 409
                 claims2 = {"bookingId": "b2", "consoleId": "c1", "userId": "u2", "exp": now + 60, "jti": "j2"}
                 req_conflict = FakeRequest(
                     "POST",
@@ -288,7 +369,6 @@ class ServerSecurityTests(unittest.TestCase):
                 resp_conflict = await server.handle_offer(req_conflict)
                 self.assertEqual(resp_conflict.status, 409)
 
-                # Same booking reconnects -> closes previous pc
                 req_reconn = FakeRequest(
                     "POST",
                     "/offer",
@@ -301,7 +381,6 @@ class ServerSecurityTests(unittest.TestCase):
                 second_pc = server.ACTIVE_BY_BOOKING["b1"].pc
                 self.assertIsNot(first_pc, second_pc)
 
-                # Internal revoke -> closes active session and blocks token reuse
                 req_revoke = FakeRequest(
                     "POST",
                     "/internal/revoke",
@@ -317,8 +396,13 @@ class ServerSecurityTests(unittest.TestCase):
                 with self.assertRaises(server.web.HTTPUnauthorized):
                     server.verify_stream_token(tok1, "test-secret-key", now=now + 1)
 
-                # Short exp triggers hard server-side teardown
-                claims_short = {"bookingId": "b3", "consoleId": "c2", "userId": "u3", "exp": server.time.time() + 0.05, "jti": "j3"}
+                claims_short = {
+                    "bookingId": "b3",
+                    "consoleId": "c2",
+                    "userId": "u3",
+                    "exp": server.time.time() + 0.05,
+                    "jti": "j3",
+                }
                 req_short = FakeRequest(
                     "POST",
                     "/offer",
@@ -336,14 +420,115 @@ class ServerSecurityTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_create_answer_runs_before_session_start_and_vp8_fallback(self) -> None:
+        async def _run() -> None:
+            orig_resolve = server.resolve_console_psn_credentials
+            orig_start = server.ChiakiSession.start
+            orig_h264_mod = server._aiortc_h264
+            orig_answer = server.RTCPeerConnection.default_answer_sdp
+
+            server._aiortc_h264 = types.SimpleNamespace(
+                H264Encoder=types.SimpleNamespace(pack=lambda _pkt: ([], 0)),
+            )
+            os.environ["CHIAKI_CODEC"] = "h264"
+            os.environ["H264_PASSTHROUGH"] = "1"
+            os.environ.pop("CHIAKI_BITRATE", None)
+
+            call_order: list[str] = []
+            observed_in_start: dict = {}
+
+            async def fake_resolve(_cid: str):
+                return "psn-tok", "psn-acc"
+
+            orig_create_answer = server.RTCPeerConnection.createAnswer
+
+            async def traced_create_answer(self):
+                call_order.append("createAnswer")
+                return types.SimpleNamespace(
+                    sdp="v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 97\r\na=rtpmap:97 VP8/90000\r\n",
+                    type="answer",
+                )
+
+            async def traced_start(self):
+                call_order.append("session.start")
+                observed_in_start["passthrough"] = self.h264_passthrough
+                observed_in_start["bitrate"] = self.effective_chiaki_bitrate_kbps
+
+            server.resolve_console_psn_credentials = fake_resolve
+            server.RTCPeerConnection.createAnswer = traced_create_answer
+            server.ChiakiSession.start = traced_start
+            try:
+                now = server.time.time()
+                req = FakeRequest(
+                    "POST",
+                    "/offer",
+                    body={"sdp": "v=0", "type": "offer", "booking_id": "b-vp8", "console_id": "c-vp8"},
+                )
+                req["stream_claims"] = {
+                    "bookingId": "b-vp8",
+                    "consoleId": "c-vp8",
+                    "userId": "u1",
+                    "exp": now + 60,
+                    "jti": "j-vp8",
+                }
+                resp = await server.handle_offer(req)
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(call_order, ["createAnswer", "session.start"])
+                self.assertFalse(observed_in_start["passthrough"])
+                self.assertEqual(observed_in_start["bitrate"], 8000)
+                await server.ACTIVE_BY_BOOKING["b-vp8"].close("test cleanup")
+            finally:
+                server.resolve_console_psn_credentials = orig_resolve
+                server.ChiakiSession.start = orig_start
+                server.RTCPeerConnection.createAnswer = orig_create_answer
+                server._aiortc_h264 = orig_h264_mod
+                server.RTCPeerConnection.default_answer_sdp = orig_answer
+
+        asyncio.run(_run())
+
+    def test_inject_sdp_video_bitrate_rfc4566_order(self) -> None:
+        sdp = (
+            "v=0\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n"
+            "c=IN IP4 0.0.0.0\r\n"
+            "a=rtpmap:96 H264/90000\r\n"
+            "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1\r\n"
+            "a=rtpmap:97 VP8/90000\r\n"
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            "a=rtpmap:111 opus/48000/2\r\n"
+        )
+        out = server._inject_sdp_video_bitrate(sdp, 2_500_000, 3_800_000, 4_500_000)
+        lines = out.splitlines()
+        c_idx = lines.index("c=IN IP4 0.0.0.0")
+        b_idx = lines.index("b=AS:4500")
+        a_idx = lines.index("a=rtpmap:96 H264/90000")
+        self.assertGreater(b_idx, c_idx)
+        self.assertLess(b_idx, a_idx)
+        fmtp = next(line for line in lines if line.startswith("a=fmtp:96"))
+        self.assertIn("x-google-min-bitrate=2500", fmtp)
+        self.assertIn("x-google-start-bitrate=3800", fmtp)
+        self.assertIn("x-google-max-bitrate=4500", fmtp)
+
     def test_black_frame_yuv_and_queue_size(self) -> None:
         session = server.ChiakiSession()
         self.assertEqual(session.video_queue.maxsize, 1)
+        self.assertEqual(session.audio_queue.maxsize, 4)
         track = server.BridgeVideoTrack(session, width=320, height=180, fps=60)
         frame = track._make_black_frame()
         self.assertEqual(frame.planes[0].data, b"\x00" * (320 * 180))
         self.assertEqual(frame.planes[1].data, b"\x80" * (160 * 90))
         self.assertEqual(frame.planes[2].data, b"\x80" * (160 * 90))
+
+    def test_bridge_audio_track_pts_starts_at_zero_and_paces(self) -> None:
+        async def _run() -> None:
+            session = server.ChiakiSession()
+            track = server.BridgeAudioTrack(session, sample_rate=48000, samples=960)
+            f1 = await track.recv()
+            f2 = await track.recv()
+            self.assertEqual(f1.pts, 0)
+            self.assertEqual(f2.pts, 960)
+
+        asyncio.run(_run())
 
     def test_stderr_translation_and_stream_events(self) -> None:
         self.assertEqual(
@@ -371,7 +556,7 @@ class ServerSecurityTests(unittest.TestCase):
         quit_ev = server.translate_chiaki_stderr("[chiaki-bridge] quit event: stopped")
         self.assertEqual(quit_ev["type"], "STREAM_FAILED")
 
-    def test_gamepad_mask_blocks_ps_and_share_for_renters(self) -> None:
+    def test_gamepad_mask_blocks_ps_and_share_for_renters_and_handles_bad_payloads(self) -> None:
         btns = [0] * 18
         btns[0] = 1   # Cross
         btns[8] = 1   # Share
@@ -386,6 +571,12 @@ class ServerSecurityTests(unittest.TestCase):
         self.assertTrue(renter_mask & server.CHIAKI_BUTTON_TOUCHPAD)
         self.assertFalse(renter_mask & server.CHIAKI_BUTTON_PS)
         self.assertFalse(renter_mask & server.CHIAKI_BUTTON_SHARE)
+
+        # Malformed payloads must not raise
+        self.assertEqual(renter.build_gamepad_mask({"btns": 12345}), 0)
+        self.assertEqual(renter.build_gamepad_mask({"btns": "111"}), 0)
+        renter.proc = types.SimpleNamespace(stdin=types.SimpleNamespace(is_closing=lambda: False, write=lambda _b: None))
+        renter.send_gamepad({"btns": None, "lx": float("nan"), "ly": "bad", "l2": None})
 
         host = server.ChiakiSession(allow_ps_button=True)
         host_mask = host.build_gamepad_mask({"btns": btns})
@@ -437,14 +628,8 @@ class ServerSecurityTests(unittest.TestCase):
 
     def test_h264_passthrough_annexb_sps_pps_and_track_recv(self) -> None:
         orig_h264_mod = server._aiortc_h264
-        orig_codec_env = os.environ.get("CHIAKI_CODEC")
-        orig_pt_env = os.environ.get("H264_PASSTHROUGH")
-        orig_br_env = os.environ.get("CHIAKI_BITRATE")
         server._aiortc_h264 = types.SimpleNamespace(
             H264Encoder=types.SimpleNamespace(pack=lambda _pkt: ([], 0)),
-            MIN_BITRATE=2_500_000,
-            DEFAULT_BITRATE=3_800_000,
-            MAX_BITRATE=4_500_000,
         )
         os.environ["CHIAKI_CODEC"] = "h264"
         os.environ["H264_PASSTHROUGH"] = "1"
@@ -455,18 +640,24 @@ class ServerSecurityTests(unittest.TestCase):
             self.assertIsNone(session._video_decoder)
             self.assertEqual(session.effective_chiaki_bitrate_kbps, 3800)
 
+            aud = b"\x09\xf0"
             sps = b"\x67\x42\xe0\x1f\xaa"
             pps = b"\x68\xce\x38\x80"
             idr = b"\x65\x88\x84\x21"
             p_frame = b"\x41\x9a\x22\x10"
+
+            # Leading P-frame before any IDR is dropped and does not mark STREAM_READY.
+            session._passthrough_video(b"\x00\x00\x00\x01" + p_frame)
+            self.assertTrue(session.video_queue.empty())
+            self.assertFalse(session._stream_ready)
 
             # Standalone SPS+PPS buffer is cached and not queued alone.
             session._passthrough_video(b"\x00\x00\x00\x01" + sps + b"\x00\x00\x01" + pps)
             self.assertTrue(session.video_queue.empty())
             self.assertFalse(session._stream_ready)
 
-            # IDR without inline SPS/PPS gets cached SPS+PPS prepended.
-            session._passthrough_video(b"\x00\x00\x00\x01" + idr)
+            # IDR with AUD prepends cached SPS+PPS *after* AUD.
+            session._passthrough_video(b"\x00\x00\x00\x01" + aud + b"\x00\x00\x00\x01" + idr)
             self.assertFalse(session.video_queue.empty())
             self.assertTrue(session._stream_ready)
             self.assertTrue(session._queued_is_keyframe)
@@ -480,12 +671,14 @@ class ServerSecurityTests(unittest.TestCase):
                 self.assertIsInstance(pkt1, server.Packet)
                 self.assertEqual(
                     bytes(pkt1),
-                    b"\x00\x00\x00\x01" + sps + b"\x00\x00\x00\x01" + pps + b"\x00\x00\x00\x01" + idr,
+                    b"\x00\x00\x00\x01" + aud
+                    + b"\x00\x00\x00\x01" + sps
+                    + b"\x00\x00\x00\x01" + pps
+                    + b"\x00\x00\x00\x01" + idr,
                 )
                 self.assertEqual(pkt1.pts, pkt1.dts)
                 self.assertGreater(pkt1.pts, 0)
 
-                # Subsequent P-frame should NOT prepend SPS/PPS again.
                 session._passthrough_video(b"\x00\x00\x00\x01" + p_frame)
                 pkt2 = await track.recv()
                 self.assertEqual(bytes(pkt2), b"\x00\x00\x00\x01" + p_frame)
@@ -493,7 +686,6 @@ class ServerSecurityTests(unittest.TestCase):
 
             asyncio.run(_recv_checks())
 
-            # HEVC or disabled flag falls back to decoder path.
             os.environ["CHIAKI_CODEC"] = "h265"
             hevc_session = server.ChiakiSession(quality="balanced")
             self.assertFalse(hevc_session.h264_passthrough)
@@ -506,18 +698,6 @@ class ServerSecurityTests(unittest.TestCase):
             self.assertIsNotNone(no_pt_session._video_decoder)
         finally:
             server._aiortc_h264 = orig_h264_mod
-            if orig_codec_env is None:
-                os.environ.pop("CHIAKI_CODEC", None)
-            else:
-                os.environ["CHIAKI_CODEC"] = orig_codec_env
-            if orig_pt_env is None:
-                os.environ.pop("H264_PASSTHROUGH", None)
-            else:
-                os.environ["H264_PASSTHROUGH"] = orig_pt_env
-            if orig_br_env is None:
-                os.environ.pop("CHIAKI_BITRATE", None)
-            else:
-                os.environ["CHIAKI_BITRATE"] = orig_br_env
 
     def test_sdp_negotiated_h264_detection(self) -> None:
         h264_sdp = (
@@ -534,6 +714,34 @@ class ServerSecurityTests(unittest.TestCase):
         )
         self.assertTrue(server._sdp_negotiated_h264(h264_sdp))
         self.assertFalse(server._sdp_negotiated_h264(vp8_sdp))
+
+    def test_env_fallback_mode_without_supabase(self) -> None:
+        async def _run() -> None:
+            with self.assertRaises(server.web.HTTPInternalServerError):
+                await server.resolve_console_credentials("c1")
+
+            os.environ["PS5_HOST"] = "192.168.1.50"
+            os.environ["PS5_REGIST_KEY"] = "deadbeef"
+            creds = await server.resolve_console_credentials("c1")
+            self.assertEqual(creds.source, "env-local")
+            self.assertEqual(creds.ps5_host, "192.168.1.50")
+            self.assertEqual(creds.regist_key, "deadbeef")
+
+        asyncio.run(_run())
+
+    def test_create_app_registers_static_web_routes(self) -> None:
+        app = server.create_app()
+        routes = set(app.router.routes)
+        self.assertIn(("GET", "/health"), routes)
+        self.assertIn(("GET", "/ice-config"), routes)
+        self.assertIn(("POST", "/offer"), routes)
+        self.assertIn(("POST", "/psn/link"), routes)
+        self.assertIn(("POST", "/internal/revoke"), routes)
+        self.assertIn(("GET", "/"), routes)
+        self.assertIn(("GET", "/webrtc.js"), routes)
+        self.assertIn(("GET", "/gamepad.js"), routes)
+        self.assertIn(("GET", "/config.js"), routes)
+        self.assertIn(("GET", "/styles.css"), routes)
 
 
 if __name__ == "__main__":

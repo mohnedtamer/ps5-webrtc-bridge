@@ -1,5 +1,7 @@
 FROM python:3.12-slim
 
+ARG CHIAKI_NG_COMMIT=43728af2e639fecb8a7af1cd68c29820a40de973
+
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -28,9 +30,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && pip install --no-cache-dir protobuf
 
 WORKDIR /tmp/build-chiaki
-COPY chiaki_bridge.c /tmp/build-chiaki/chiaki_bridge.c
-RUN git clone --depth 1 --recurse-submodules --shallow-submodules \
+COPY app/chiaki_bridge.c /tmp/build-chiaki/chiaki_bridge.c
+RUN git clone --recurse-submodules --shallow-submodules \
     https://github.com/chiaki-ng/chiaki-ng.git src \
+    && git -C src checkout "${CHIAKI_NG_COMMIT}" \
+    && git -C src submodule update --init --recursive --depth 1 \
     && printf '\nadd_executable(chiaki-bridge /tmp/build-chiaki/chiaki_bridge.c)\ntarget_link_libraries(chiaki-bridge chiaki-lib)\ninstall(TARGETS chiaki-bridge RUNTIME DESTINATION bin)\n' >> src/CMakeLists.txt \
     && cmake -S src -B out -G Ninja \
        -DCMAKE_BUILD_TYPE=Release \
@@ -44,9 +48,17 @@ RUN git clone --depth 1 --recurse-submodules --shallow-submodules \
     && rm -rf /tmp/build-chiaki
 
 WORKDIR /app
-COPY requirements.txt /app/requirements.txt
+COPY app/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
-COPY server.py /app/server.py
+COPY app/server.py /app/server.py
+COPY web /app/web
+
+RUN useradd --create-home --shell /usr/sbin/nologin appuser \
+    && chown -R appuser:appuser /app
+USER appuser
 
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"
+
 CMD ["python3", "-u", "server.py"]

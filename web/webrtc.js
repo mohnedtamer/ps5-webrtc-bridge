@@ -3,6 +3,9 @@
   const apiBase = (cfg.API_BASE_URL || "").replace(/\/$/, "");
   const icePath = cfg.ICE_CONFIG_PATH || "/ice-config";
   const offerPath = cfg.OFFER_PATH || "/offer";
+  const streamToken = String(cfg.STREAM_TOKEN || "").trim();
+  const bookingId = String(cfg.BOOKING_ID || "").trim();
+  const consoleId = String(cfg.CONSOLE_ID || "").trim();
 
   const MODE_LABELS = { fit: "احتواء", cover: "قص", stretch: "تمديد" };
 
@@ -21,6 +24,7 @@
   const fsExitIcon = fullscreenBtn.querySelector(".icon-fs-exit");
   const connBadge = document.getElementById("connBadge");
   const connLabel = document.getElementById("connLabel");
+  const hud = document.getElementById("hud");
   const displayMenuBtn = document.getElementById("displayMenuBtn");
   const displayMenu = document.getElementById("displayMenu");
   const modeOpts = document.querySelectorAll(".mode-opt");
@@ -34,9 +38,16 @@
   const errorToast = document.getElementById("errorToast");
 
   const diagParams = new URLSearchParams(window.location.search);
-  const showDiagStats = diagParams.get("host_test") === "1" || diagParams.get("diag") === "1";
+  const showDiagStats = Boolean(cfg.IS_HOST_TEST) || diagParams.get("diag") === "1";
 
   let pc = null;
+  let statusDc = null;
+  let gamepadDc = null;
+  let connectAbort = null;
+  let connectGen = 0;
+  let isConnecting = false;
+  let playInFlight = null;
+  let disconnectGraceTimer = null;
   let hudTimer = null;
   let statsTimer = null;
   let lastJitterDelay = 0;
@@ -45,7 +56,22 @@
   let endTimer = null;
   let videoNativeFs = false;
   let streamReady = false;
-  let selectedQuality = localStorage.getItem("pxraid_quality") || "balanced";
+
+  function readSavedQuality() {
+    try {
+      return localStorage.getItem("pxraid_quality") || "balanced";
+    } catch (_) {
+      return "balanced";
+    }
+  }
+
+  function saveQuality(q) {
+    try {
+      localStorage.setItem("pxraid_quality", q);
+    } catch (_) {}
+  }
+
+  let selectedQuality = readSavedQuality();
   if (qualitySelect && ["balanced", "high", "saver"].includes(selectedQuality)) {
     qualitySelect.value = selectedQuality;
   }
@@ -53,9 +79,10 @@
   function parseBookingTime(raw) {
     if (raw == null || raw === "") return null;
     const str = String(raw).trim();
-    if (/^\d+$/.test(str)) {
+    if (/^\d+(\.\d+)?$/.test(str)) {
       const n = Number(str);
-      return str.length <= 10 ? n * 1000 : n;
+      if (!Number.isFinite(n)) return null;
+      return n < 1e12 ? n * 1000 : n;
     }
     const ms = Date.parse(str);
     return Number.isFinite(ms) ? ms : null;
@@ -64,7 +91,7 @@
   function getBookingWindow() {
     const params = new URLSearchParams(window.location.search);
     const startRaw = params.get("start") || params.get("session_start") || cfg.SESSION_START;
-    const endRaw = params.get("end") || params.get("session_end") || cfg.SESSION_END;
+    const endRaw = params.get("end") || params.get("session_end") || cfg.SESSION_END || cfg.TOKEN_EXP;
     return {
       start: parseBookingTime(startRaw),
       end: parseBookingTime(endRaw),
@@ -72,7 +99,11 @@
   }
 
   function formatClock(ms) {
-    return new Intl.DateTimeFormat("ar", { hour: "2-digit", minute: "2-digit" }).format(ms);
+    return new Intl.DateTimeFormat("ar", {
+      hour: "2-digit",
+      minute: "2-digit",
+      numberingSystem: "latn",
+    }).format(ms);
   }
 
   function setIdleStatus(text, showRetryBtn, progressPct = null) {
@@ -84,7 +115,8 @@
         loadingBarWrap.hidden = true;
       } else {
         loadingBarWrap.hidden = false;
-        loadingBarFill.style.width = `${Math.max(8, Math.min(100, progressPct))}%`;
+        const pct = Math.max(8, Math.min(100, progressPct));
+        loadingBarFill.style.transform = `scaleX(${pct / 100})`;
       }
     }
   }
@@ -154,19 +186,14 @@
     if (typeof video.webkitEnterFullscreen === "function" && video.webkitSupportsFullscreen && video.readyState >= 1) {
       try {
         video.webkitEnterFullscreen();
-        await new Promise((r) => setTimeout(r, 120));
-        if (video.webkitPresentingFullscreen || videoNativeFs) {
-          syncFullscreenUi();
-          return;
-        }
+        syncFullscreenUi();
+        return;
       } catch (_) {
         // Fall through to viewport fallback
       }
     }
 
-    // iOS Safari fallback when native Fullscreen API is unavailable
     setFallbackFullscreen(true);
-    window.scrollTo(0, 1);
     syncFullscreenUi();
   }
 
@@ -195,20 +222,41 @@
     if (!video.muted) autoplayAudioBtn.hidden = true;
   }
 
-  function hideHud() {
-    clearTimeout(hudTimer);
+  function closeDisplayMenu(restoreFocus = false) {
+    if (displayMenu.hidden) return;
     displayMenu.hidden = true;
     displayMenuBtn.setAttribute("aria-expanded", "false");
+    if (restoreFocus) displayMenuBtn.focus();
+  }
+
+  function hideHud() {
+    clearTimeout(hudTimer);
+    closeDisplayMenu(false);
     stage.classList.add("hud-hidden");
-    if (hudRevealBtn) hudRevealBtn.hidden = false;
+    if (hud) {
+      const hadFocus = hud.contains(document.activeElement);
+      hud.inert = true;
+      if (hudRevealBtn) {
+        hudRevealBtn.hidden = false;
+        if (hadFocus) hudRevealBtn.focus();
+      }
+    } else if (hudRevealBtn) {
+      hudRevealBtn.hidden = false;
+    }
   }
 
   function revealHud() {
     stage.classList.remove("hud-hidden");
+    if (hud) hud.inert = false;
     if (hudRevealBtn) hudRevealBtn.hidden = true;
     clearTimeout(hudTimer);
+    const pointerOrFocusInside = Boolean(
+      hud && (hud.matches(":hover") || hud.contains(document.activeElement))
+    );
     const shouldAutoHide =
-      (stage.classList.contains("has-stream") || isFullscreen()) && displayMenu.hidden;
+      (stage.classList.contains("has-stream") || isFullscreen()) &&
+      displayMenu.hidden &&
+      !pointerOrFocusInside;
     if (!shouldAutoHide) return;
     hudTimer = setTimeout(() => {
       hideHud();
@@ -218,9 +266,20 @@
   function applyDisplayMode(mode) {
     stage.dataset.fit = mode;
     setBtnLabel(displayMenuBtn, `العرض: ${MODE_LABELS[mode] || mode}`);
-    modeOpts.forEach((btn) => btn.classList.toggle("active", btn.dataset.mode === mode));
+    modeOpts.forEach((btn) => {
+      const isSelected = btn.dataset.mode === mode;
+      btn.classList.toggle("active", isSelected);
+      btn.setAttribute("aria-checked", String(isSelected));
+    });
     zoomWrap.hidden = mode !== "cover";
     video.style.transform = mode === "cover" ? `scale(${zoomRange.value})` : "";
+  }
+
+  function authHeaders(extra = {}) {
+    return {
+      ...extra,
+      Authorization: `Bearer ${streamToken}`,
+    };
   }
 
   async function readJsonSafe(res, label) {
@@ -228,13 +287,17 @@
     try {
       return JSON.parse(text);
     } catch (_) {
-      throw new Error(`استجابة ${label} غير صالحة (ليست JSON)`);
+      throw new Error(`استجابة \u2068${label}\u2069 غير صالحة`);
     }
   }
 
-  async function fetchIceServers() {
-    const res = await fetch(`${apiBase}${icePath}`, { method: "GET" });
-    if (!res.ok) throw new Error(`فشل جلب إعدادات ICE (${res.status})`);
+  async function fetchIceServers(signal) {
+    const res = await fetch(`${apiBase}${icePath}`, {
+      method: "GET",
+      headers: authHeaders(),
+      signal,
+    });
+    if (!res.ok) throw new Error(`فشل جلب إعدادات \u2068ICE\u2069 \u2068(${res.status})\u2069`);
     const data = await readJsonSafe(res, "ICE");
     return Array.isArray(data) ? data : data.iceServers || [];
   }
@@ -329,17 +392,41 @@
   }
 
   function disconnect(manual = false) {
+    connectGen += 1;
+    if (connectAbort) {
+      connectAbort.abort();
+      connectAbort = null;
+    }
+    isConnecting = false;
+    clearTimeout(disconnectGraceTimer);
+    disconnectGraceTimer = null;
     clearTimeout(hudTimer);
     stopStatsLoop();
     streamReady = false;
+    playInFlight = null;
     stage.classList.remove("hud-hidden", "has-stream");
+    if (hud) hud.inert = false;
     if (hudRevealBtn) hudRevealBtn.hidden = true;
     autoplayAudioBtn.hidden = true;
     if (window.PX_GAMEPAD) window.PX_GAMEPAD.setDataChannel(null);
-    if (pc) {
-      pc.close();
-      pc = null;
+
+    if (statusDc) {
+      statusDc.onmessage = null;
+      try { statusDc.close(); } catch (_) {}
+      statusDc = null;
     }
+    if (gamepadDc) {
+      try { gamepadDc.close(); } catch (_) {}
+      gamepadDc = null;
+    }
+    if (pc) {
+      const oldPc = pc;
+      pc = null;
+      oldPc.onconnectionstatechange = null;
+      oldPc.ontrack = null;
+      try { oldPc.close(); } catch (_) {}
+    }
+
     video.srcObject = null;
     setState("disconnected", "غير متصل");
     if (manual) {
@@ -347,35 +434,70 @@
     }
   }
 
+  async function safeStartVideoPlayback() {
+    if (playInFlight) return;
+    playInFlight = video.play().catch((err) => {
+      if (err && err.name === "NotAllowedError") {
+        video.muted = true;
+        syncMuteBtn();
+        autoplayAudioBtn.hidden = false;
+        return video.play().catch(() => {});
+      }
+      return undefined;
+    }).finally(() => {
+      playInFlight = null;
+    });
+    await playInFlight;
+  }
+
   async function connect() {
+    if (isConnecting) return;
+
     const { start, end } = getBookingWindow();
     const now = Date.now();
-    if (start && now < start) {
+    if (start !== null && now < start) {
       evaluateBooking();
       return;
     }
-    if (end && now >= end) {
+    if (end !== null && now >= end) {
       evaluateBooking();
       return;
     }
+
+    if (!streamToken || !bookingId || !consoleId) {
+      const missingMsg = "بيانات جلسة البث غير مكتملة (التوكن أو معرف الجهاز غير موجود)";
+      showError(missingMsg);
+      setState("error", "خطأ");
+      setIdleStatus(missingMsg, false, null);
+      return;
+    }
+
+    disconnect(false);
+    const myGen = connectGen;
+    connectAbort = new AbortController();
+    isConnecting = true;
 
     showError("");
     streamReady = false;
     setState("connecting", "جاري الاتصال");
-    setIdleStatus("جاري البحث عن جهاز PlayStation...", false, 15);
+    setIdleStatus("جاري البحث عن جهاز PlayStation", false, 15);
 
     try {
-      const iceServers = await fetchIceServers();
-      pc = new RTCPeerConnection({ iceServers });
+      const iceServers = await fetchIceServers(connectAbort.signal);
+      if (myGen !== connectGen) return;
 
-      const videoTransceiver = pc.addTransceiver("video", { direction: "recvonly" });
-      const audioTransceiver = pc.addTransceiver("audio", { direction: "recvonly" });
+      const peer = new RTCPeerConnection({ iceServers });
+      pc = peer;
+
+      const videoTransceiver = peer.addTransceiver("video", { direction: "recvonly" });
+      const audioTransceiver = peer.addTransceiver("audio", { direction: "recvonly" });
       applyLowLatencyReceiverHint(videoTransceiver && videoTransceiver.receiver);
       applyLowLatencyReceiverHint(audioTransceiver && audioTransceiver.receiver);
 
-      const statusDc = pc.createDataChannel("status", { ordered: true });
-      statusDc.onmessage = (evt) => {
-        if (typeof evt.data !== "string") return;
+      const sDc = peer.createDataChannel("status", { ordered: true });
+      statusDc = sDc;
+      sDc.onmessage = (evt) => {
+        if (myGen !== connectGen || typeof evt.data !== "string") return;
         let msg = null;
         try {
           msg = JSON.parse(evt.data);
@@ -385,7 +507,7 @@
         if (!msg || typeof msg !== "object") return;
         if (msg.type === "STATUS") {
           if (!streamReady) {
-            setIdleStatus(msg.message || "جاري الاتصال...", false, typeof msg.progress === "number" ? msg.progress : 45);
+            setIdleStatus(msg.message || "جاري الاتصال", false, typeof msg.progress === "number" ? msg.progress : 45);
           }
         } else if (msg.type === "STREAM_READY") {
           streamReady = true;
@@ -397,77 +519,109 @@
         } else if (msg.type === "STREAM_FAILED") {
           const reason = msg.message || "تعذر الاتصال بجهاز PlayStation";
           showError(reason);
-          disconnect();
+          disconnect(false);
           setState("error", "خطأ");
-          setIdleStatus(reason, true, null);
+          setIdleStatus(reason, msg.stage !== "expired", null);
         }
       };
 
-      const dc = pc.createDataChannel("gamepad", { ordered: false, maxRetransmits: 0 });
-      if (window.PX_GAMEPAD) window.PX_GAMEPAD.setDataChannel(dc);
+      const gDc = peer.createDataChannel("gamepad", { ordered: false, maxRetransmits: 0 });
+      gamepadDc = gDc;
+      if (window.PX_GAMEPAD) window.PX_GAMEPAD.setDataChannel(gDc);
 
-      pc.ontrack = async (event) => {
+      peer.ontrack = (event) => {
+        if (myGen !== connectGen || pc !== peer) return;
         applyLowLatencyReceiverHint(event.receiver);
-        applyLowLatencyReceiverHints(pc);
-        if (!video.srcObject) {
-          video.srcObject = event.streams[0] || new MediaStream([event.track]);
-        } else if (!event.streams[0]) {
-          video.srcObject.addTrack(event.track);
-        }
+        applyLowLatencyReceiverHints(peer);
 
-        try {
-          await video.play();
-        } catch (_) {
-          // Safari/Chrome blocks unmuted autoplay without gesture; mute to start video and surface audio prompt
-          video.muted = true;
-          syncMuteBtn();
-          autoplayAudioBtn.hidden = false;
-          video.play().catch(() => {});
+        let stream = video.srcObject;
+        if (!(stream instanceof MediaStream)) {
+          stream = new MediaStream();
+          video.srcObject = stream;
         }
+        if (!stream.getTracks().some((t) => t.id === event.track.id)) {
+          stream.addTrack(event.track);
+        }
+        safeStartVideoPlayback();
       };
 
-      pc.onconnectionstatechange = () => {
-        if (!pc) return;
-        const s = pc.connectionState;
+      peer.onconnectionstatechange = () => {
+        if (myGen !== connectGen || pc !== peer) return;
+        const s = peer.connectionState;
         if (s === "connected") {
-          applyLowLatencyReceiverHints(pc);
+          clearTimeout(disconnectGraceTimer);
+          disconnectGraceTimer = null;
+          applyLowLatencyReceiverHints(peer);
           if (streamReady) {
             setState("connected", "متصل");
             revealHud();
           }
-        } else if (s === "failed" || s === "disconnected" || s === "closed") {
+        } else if (s === "disconnected") {
+          if (!disconnectGraceTimer) {
+            disconnectGraceTimer = setTimeout(() => {
+              disconnectGraceTimer = null;
+              if (myGen === connectGen && pc === peer && peer.connectionState === "disconnected") {
+                disconnect(false);
+                setIdleStatus("انقطع الاتصال", true, null);
+              }
+            }, 5000);
+          }
+        } else if (s === "failed" || s === "closed") {
+          clearTimeout(disconnectGraceTimer);
+          disconnectGraceTimer = null;
           if (s === "failed") showError("فشل اتصال WebRTC");
-          disconnect();
+          disconnect(false);
           setIdleStatus("انقطع الاتصال", true, null);
         }
       };
 
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      await waitForIceGathering(pc);
+      const offer = await peer.createOffer();
+      if (myGen !== connectGen) return;
+      await peer.setLocalDescription(offer);
+      if (myGen !== connectGen) return;
+      await waitForIceGathering(peer);
+      if (myGen !== connectGen) return;
 
       const res = await fetch(`${apiBase}${offerPath}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        signal: connectAbort.signal,
         body: JSON.stringify({
-          sdp: pc.localDescription.sdp,
-          type: pc.localDescription.type,
+          sdp: peer.localDescription.sdp,
+          type: peer.localDescription.type,
           quality: selectedQuality,
+          booking_id: bookingId,
+          console_id: consoleId,
         }),
       });
-      if (!res.ok) throw new Error(`فشل إرسال Offer (${res.status})`);
+      if (myGen !== connectGen) return;
+      if (!res.ok) {
+        let detail = "";
+        try {
+          const errJson = await res.json();
+          if (errJson && errJson.error) detail = `: ${errJson.error}`;
+        } catch (_) {}
+        throw new Error(`فشل إرسال \u2068Offer\u2069 \u2068(${res.status})\u2069${detail}`);
+      }
 
       const answer = await readJsonSafe(res, "Offer");
+      if (myGen !== connectGen) return;
       if (!answer || typeof answer.sdp !== "string" || typeof answer.type !== "string") {
         throw new Error("بيانات SDP غير مكتملة من السيرفر");
       }
-      await pc.setRemoteDescription(new RTCSessionDescription(answer));
-      applyLowLatencyReceiverHints(pc);
+      await peer.setRemoteDescription(new RTCSessionDescription(answer));
+      if (myGen !== connectGen) return;
+      applyLowLatencyReceiverHints(peer);
     } catch (err) {
+      if (myGen !== connectGen || (err && err.name === "AbortError")) return;
       showError(err && err.message ? err.message : "تعذر الاتصال");
-      disconnect();
+      disconnect(false);
       setState("error", "خطأ");
       setIdleStatus("تعذر الاتصال بالبث", true, null);
+    } finally {
+      if (myGen === connectGen) {
+        isConnecting = false;
+      }
     }
   }
 
@@ -478,37 +632,40 @@
     const { start, end } = getBookingWindow();
     const now = Date.now();
 
-    if (end && now >= end) {
-      disconnect();
+    if (end !== null && now >= end) {
+      disconnect(false);
       sessionBtn.disabled = true;
-      setIdleStatus("انتهى وقت الجلسة", false);
+      setBtnLabel(sessionBtn, "انتهت الجلسة");
+      setIdleStatus("انتهى وقت الجلسة", false, null);
       return;
     }
 
     sessionBtn.disabled = false;
 
-    if (start && now < start) {
+    if (start !== null && now < start) {
       setState("disconnected", "في الانتظار");
-      setIdleStatus(`تبدأ الجلسة الساعة ${formatClock(start)}`, false);
+      sessionBtn.disabled = true;
+      setBtnLabel(sessionBtn, "في الانتظار");
+      setIdleStatus(`تبدأ الجلسة الساعة \u2068${formatClock(start)}\u2069`, false, null);
       bookingTimer = setTimeout(evaluateBooking, Math.min(start - now, 2147483647));
       return;
     }
 
-    if (end && now < end) {
+    if (end !== null && now < end) {
       endTimer = setTimeout(evaluateBooking, Math.min(end - now, 2147483647));
     }
 
-    if (!pc) connect();
+    if (!pc && !isConnecting) connect();
   }
 
   // Events
   startBtn.addEventListener("click", connect);
-  sessionBtn.addEventListener("click", () => (pc ? disconnect(true) : connect()));
+  sessionBtn.addEventListener("click", () => (pc || isConnecting ? disconnect(true) : connect()));
   if (qualitySelect) {
     qualitySelect.addEventListener("change", () => {
       selectedQuality = qualitySelect.value || "balanced";
-      localStorage.setItem("pxraid_quality", selectedQuality);
-      if (pc) {
+      saveQuality(selectedQuality);
+      if (pc || isConnecting) {
         disconnect(false);
         connect();
       }
@@ -545,8 +702,7 @@
   modeOpts.forEach((btn) => {
     btn.addEventListener("click", () => {
       applyDisplayMode(btn.dataset.mode);
-      displayMenu.hidden = true;
-      displayMenuBtn.setAttribute("aria-expanded", "false");
+      closeDisplayMenu(true);
       revealHud();
     });
   });
@@ -562,6 +718,13 @@
       e.stopPropagation();
       revealHud();
     });
+  }
+
+  if (hud) {
+    hud.addEventListener("pointerenter", () => clearTimeout(hudTimer));
+    hud.addEventListener("pointerleave", () => revealHud());
+    hud.addEventListener("focusin", () => clearTimeout(hudTimer));
+    hud.addEventListener("focusout", () => revealHud());
   }
 
   zoomRange.addEventListener("input", () => {
@@ -595,11 +758,13 @@
 
   video.addEventListener("webkitbeginfullscreen", () => {
     videoNativeFs = true;
+    setFallbackFullscreen(false);
     syncFullscreenUi();
   });
 
   video.addEventListener("webkitendfullscreen", () => {
     videoNativeFs = false;
+    setFallbackFullscreen(false);
     syncFullscreenUi();
     revealHud();
   });
@@ -612,9 +777,8 @@
   window.addEventListener("resize", syncFullscreenUi);
 
   stage.addEventListener("pointerdown", (e) => {
-    if (!displayMenu.contains(e.target) && e.target !== displayMenuBtn) {
-      displayMenu.hidden = true;
-      displayMenuBtn.setAttribute("aria-expanded", "false");
+    if (!displayMenu.contains(e.target) && !displayMenuBtn.contains(e.target)) {
+      closeDisplayMenu(false);
     }
     if (touchPadLayer && touchPadLayer.contains(e.target)) return;
     revealHud();
@@ -625,8 +789,12 @@
     revealHud();
   });
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && stage.classList.contains("fullscreen-fallback")) {
-      exitFullscreen();
+    if (e.key === "Escape") {
+      if (!displayMenu.hidden) {
+        closeDisplayMenu(true);
+      } else if (stage.classList.contains("fullscreen-fallback")) {
+        exitFullscreen();
+      }
     }
     revealHud();
   });

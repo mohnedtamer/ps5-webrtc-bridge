@@ -8,14 +8,16 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
+from pathlib import Path
 import re
 import shutil
 import struct
 import time
 from urllib.parse import parse_qs, quote, urlparse
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from aiortc import (
     MediaStreamTrack,
     RTCConfiguration,
@@ -23,6 +25,7 @@ from aiortc import (
     RTCPeerConnection,
     RTCSessionDescription,
 )
+from aiortc.mediastreams import MediaStreamError
 try:
     from aiortc import RTCRtpSender
     import aiortc.codecs.h264 as _aiortc_h264
@@ -34,12 +37,10 @@ from av import AudioFrame, AudioResampler, CodecContext, Packet, VideoFrame
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("px-bridge")
 
-if _aiortc_h264 is not None:
-    _aiortc_h264.MIN_BITRATE = 2_500_000
-    _aiortc_h264.DEFAULT_BITRATE = 3_800_000
-    _aiortc_h264.MAX_BITRATE = 4_500_000
-
 DEFAULT_CORS_ORIGINS = {"https://pxraid.com"}
+MAX_BRIDGE_PACKET_BYTES = 16 * 1024 * 1024
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 CHIAKI_BUTTON_CROSS = 1 << 0
 CHIAKI_BUTTON_SHARE = 1 << 13
@@ -100,74 +101,60 @@ QUALITY_PRESETS: dict[str, dict] = {
 }
 
 
-def _configure_low_latency_h264_encoder() -> None:
-    """Tune aiortc's H.264 software encoder (libx264) for zero-latency streaming."""
-    if _aiortc_h264 is None or not hasattr(_aiortc_h264, "create_encoder_context"):
-        return
-    orig_create = _aiortc_h264.create_encoder_context
-    if getattr(orig_create, "_px_low_latency_patched", False):
-        return
+class SessionH264Encoder:
+    """Isolated per-session libx264 encoder avoiding global aiortc.codecs.h264 state mutation."""
 
-    def _low_latency_create_encoder_context(codec_name: str, width: int, height: int, bitrate: int):
-        if codec_name != "libx264":
-            return orig_create(codec_name, width, height, bitrate)
-        try:
-            fps = max(1, int(getattr(_aiortc_h264, "MAX_FRAME_RATE", 60)))
-            target_kbps = max(300, int(bitrate // 1000))
-            max_cap_kbps = max(target_kbps, int(getattr(_aiortc_h264, "MAX_BITRATE", bitrate) // 1000))
-            vbv_maxrate_kbps = min(max_cap_kbps, max(target_kbps, int(target_kbps * 1.1)))
-            vbv_bufsize_kbps = max(200, int(vbv_maxrate_kbps * 0.35))
+    def __init__(self, width: int, height: int, fps: int, min_bps: int, target_bps: int, max_bps: int) -> None:
+        self.width = int(width)
+        self.height = int(height)
+        self.fps = max(1, int(fps))
+        self.min_bps = max(300_000, int(min_bps))
+        self.target_bps = max(self.min_bps, int(target_bps))
+        self.max_bps = max(self.target_bps, int(max_bps))
+        self._codec = None
 
-            codec = CodecContext.create(codec_name, "w")
-            codec.width = width
-            codec.height = height
-            codec.bit_rate = bitrate
-            codec.bit_rate_tolerance = max(100_000, int(bitrate // 4))
-            codec.pix_fmt = "yuv420p"
-            codec.framerate = fractions.Fraction(fps, 1)
-            codec.time_base = fractions.Fraction(1, 90000)
-            codec.max_b_frames = 0
-            codec.gop_size = fps * 2
-            codec.thread_type = "SLICE"
-            codec.options = {
-                "profile": "baseline",
-                "level": "42" if (width >= 1920 or fps > 30) else "31",
-                "preset": os.getenv("WEBRTC_X264_PRESET", "ultrafast"),
-                "tune": "zerolatency",
-                "x264-params": (
-                    f"rc-lookahead=0:sync-lookahead=0:bframes=0:sliced-threads=1:"
-                    f"vbv-maxrate={vbv_maxrate_kbps}:vbv-bufsize={vbv_bufsize_kbps}:scenecut=0"
-                ),
-            }
-            codec.open()
-            return codec, False
-        except Exception as exc:
-            log.warning("low-latency h264 encoder config failed, falling back: %s", exc)
-            return orig_create(codec_name, width, height, bitrate)
+    def _open_codec(self, width: int, height: int):
+        target_kbps = max(300, int(self.target_bps // 1000))
+        max_cap_kbps = max(target_kbps, int(self.max_bps // 1000))
+        vbv_maxrate_kbps = min(max_cap_kbps, max(target_kbps, int(target_kbps * 1.1)))
+        vbv_bufsize_kbps = max(200, int(vbv_maxrate_kbps * 0.35))
 
-    _low_latency_create_encoder_context._px_low_latency_patched = True  # type: ignore[attr-defined]
-    _aiortc_h264.create_encoder_context = _low_latency_create_encoder_context
+        codec = CodecContext.create("libx264", "w")
+        codec.width = width
+        codec.height = height
+        codec.bit_rate = self.target_bps
+        codec.bit_rate_tolerance = max(100_000, int(self.target_bps // 4))
+        codec.pix_fmt = "yuv420p"
+        codec.framerate = fractions.Fraction(self.fps, 1)
+        codec.time_base = fractions.Fraction(1, 90000)
+        codec.max_b_frames = 0
+        codec.gop_size = self.fps * 2
+        codec.thread_type = "SLICE"
+        codec.options = {
+            "profile": "baseline",
+            "level": "42" if (width >= 1920 or self.fps > 30) else "31",
+            "preset": os.getenv("WEBRTC_X264_PRESET", "ultrafast"),
+            "tune": "zerolatency",
+            "x264-params": (
+                f"rc-lookahead=0:sync-lookahead=0:bframes=0:sliced-threads=1:"
+                f"vbv-maxrate={vbv_maxrate_kbps}:vbv-bufsize={vbv_bufsize_kbps}:scenecut=0"
+            ),
+        }
+        codec.open()
+        return codec
 
+    def encode_frame(self, frame: VideoFrame) -> list[Packet]:
+        if self._codec is None or frame.width != self._codec.width or frame.height != self._codec.height:
+            self._codec = self._open_codec(frame.width, frame.height)
+        return list(self._codec.encode(frame))
 
-_configure_low_latency_h264_encoder()
-
-
-def apply_webrtc_bitrate(min_bps: int, target_bps: int, max_bps: int, fps: int = 60) -> None:
-    """Update aiortc H.264 encoder bitrate and framerate bounds for the active quality preset."""
-    if _aiortc_h264 is None:
-        return
-    _configure_low_latency_h264_encoder()
-    _aiortc_h264.MIN_BITRATE = int(min_bps)
-    _aiortc_h264.DEFAULT_BITRATE = int(target_bps)
-    _aiortc_h264.MAX_BITRATE = int(max_bps)
-    if hasattr(_aiortc_h264, "MAX_FRAME_RATE"):
-        _aiortc_h264.MAX_FRAME_RATE = max(1, int(fps))
 
 PEER_CONNECTIONS: set[RTCPeerConnection] = set()
 ACTIVE_BY_BOOKING: dict[str, "ActiveSession"] = {}
 ACTIVE_BY_CONSOLE: dict[str, "ActiveSession"] = {}
 CONSOLE_LOCKS: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 REVOKED_BOOKINGS: dict[str, float] = {}
+REVOKED_CONSOLES: dict[str, float] = {}
 
 PSN_CLIENT_ID = "ba495a24-818c-472b-b12d-ff231c1b5745"
 PSN_CLIENT_SECRET = "mvaiZkRsAsI1IBkY"
@@ -182,6 +169,37 @@ PSN_SCOPE = (
 PSN_TOKEN_STATE_PATH = os.getenv("PSN_TOKEN_STATE_PATH", "/tmp/psn_token_state.json")
 _PSN_TOKEN_LOCK = asyncio.Lock()
 
+_SHARED_HTTP_SESSION: ClientSession | None = None
+
+
+@dataclass
+class ConsoleCredentials:
+    psn_token: str = ""
+    psn_account_id: str = ""
+    psn_device_name: str = ""
+    psn_device_uid: str = ""
+    ps5_host: str = ""
+    regist_key: str = ""
+    wakeup_key: str = ""
+    morning: str = ""
+    source: str = "env"
+
+
+def _resolve_web_dir() -> Path | None:
+    here = Path(__file__).resolve().parent
+    for candidate in (here / "web", here.parent / "web"):
+        if candidate.is_dir() and (candidate / "index.html").is_file():
+            return candidate
+    return None
+
+
+def _get_http_session(app: web.Application | None = None) -> tuple[ClientSession, bool]:
+    if app is not None and isinstance(app.get("http"), ClientSession) and not app["http"].closed:
+        return app["http"], False
+    if _SHARED_HTTP_SESSION is not None and not _SHARED_HTTP_SESSION.closed:
+        return _SHARED_HTTP_SESSION, False
+    return ClientSession(timeout=ClientTimeout(total=15)), True
+
 
 def _load_psn_token_state() -> dict:
     try:
@@ -193,11 +211,19 @@ def _load_psn_token_state() -> dict:
 
 
 def _save_psn_token_state(state: dict) -> None:
+    tmp_path = f"{PSN_TOKEN_STATE_PATH}.tmp.{os.getpid()}"
     try:
-        with open(PSN_TOKEN_STATE_PATH, "w", encoding="utf-8") as f:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(state, f)
+        os.replace(tmp_path, PSN_TOKEN_STATE_PATH)
     except Exception as exc:
         log.warning("failed to save PSN token state: %s", exc)
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
 
 
 def _parse_expires_at(raw) -> float:
@@ -231,27 +257,81 @@ def _psn_basic_headers() -> dict[str, str]:
     }
 
 
-async def _sony_refresh_token(refresh_token: str) -> dict | None:
+def _json_error(exc_cls: type[web.HTTPException], message: str) -> web.HTTPException:
+    return exc_cls(text=json.dumps({"error": message}), content_type="application/json")
+
+
+def _encode_psn_account_id(raw_user_id) -> str:
+    try:
+        uid = int(str(raw_user_id).strip())
+    except (TypeError, ValueError) as exc:
+        raise _json_error(web.HTTPBadGateway, "Invalid Sony user_id") from exc
+    if uid < 0 or uid >= (1 << 64):
+        raise _json_error(web.HTTPBadGateway, "Sony user_id out of range")
+    return base64.b64encode(uid.to_bytes(8, "little")).decode("ascii")
+
+
+def _validate_id(raw: str, name: str, *, require_uuid: bool = False) -> str:
+    val = str(raw or "").strip()
+    if not val:
+        raise _json_error(web.HTTPBadRequest, f"Missing {name}")
+    pattern = UUID_RE if require_uuid else SAFE_ID_RE
+    if not pattern.match(val):
+        raise _json_error(web.HTTPBadRequest, f"Invalid {name} format")
+    return val
+
+
+def _parse_bool_flag(raw, default: bool) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+async def _read_json_dict(request: web.Request) -> dict:
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise _json_error(web.HTTPBadRequest, "Invalid JSON body") from exc
+    if not isinstance(payload, dict):
+        raise _json_error(web.HTTPBadRequest, "Invalid JSON body")
+    return payload
+
+
+async def _sony_refresh_token(refresh_token: str, http: ClientSession | None = None) -> dict | None:
     form = {
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
         "scope": PSN_SCOPE,
         "redirect_uri": PSN_REDIRECT_URI,
     }
+    own_http = http is None
+    client = http or ClientSession(timeout=ClientTimeout(total=15))
     try:
-        async with ClientSession(timeout=ClientTimeout(total=15)) as http:
-            async with http.post(PSN_TOKEN_URL, headers=_psn_basic_headers(), data=form) as resp:
-                if resp.status != 200:
-                    body = await resp.text()
-                    log.warning("PSN token refresh failed (%s): %s", resp.status, body)
-                    return None
-                return await resp.json()
+        async with client.post(PSN_TOKEN_URL, headers=_psn_basic_headers(), data=form) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                log.warning("PSN token refresh failed (%s): %s", resp.status, body[:300])
+                return None
+            return await resp.json()
     except Exception as exc:
         log.warning("PSN token refresh error: %s", exc)
         return None
+    finally:
+        if own_http:
+            await client.close()
 
 
-async def _sony_exchange_code(code: str) -> tuple[str, str, int, str]:
+async def _sony_exchange_code(code: str, http: ClientSession | None = None) -> tuple[str, str, int, str]:
     headers = _psn_basic_headers()
     form = {
         "grant_type": "authorization_code",
@@ -259,30 +339,42 @@ async def _sony_exchange_code(code: str) -> tuple[str, str, int, str]:
         "scope": PSN_SCOPE,
         "redirect_uri": PSN_REDIRECT_URI,
     }
-    async with ClientSession(timeout=ClientTimeout(total=15)) as http:
-        async with http.post(PSN_TOKEN_URL, headers=headers, data=form) as resp:
-            if resp.status != 200:
-                body = await resp.text()
-                raise web.HTTPBadRequest(text=json.dumps({"error": f"Sony token exchange failed ({resp.status})", "detail": body}), content_type="application/json")
-            token_data = await resp.json()
+    own_http = http is None
+    client = http or ClientSession(timeout=ClientTimeout(total=15))
+    try:
+        try:
+            async with client.post(PSN_TOKEN_URL, headers=headers, data=form) as resp:
+                if resp.status != 200:
+                    body = await resp.text()
+                    log.warning("Sony token exchange failed (%s): %s", resp.status, body[:300])
+                    raise _json_error(web.HTTPBadRequest, f"Sony token exchange failed ({resp.status})")
+                token_data = await resp.json()
 
-        access_token = (token_data.get("access_token") or "").strip()
-        refresh_token = (token_data.get("refresh_token") or "").strip()
-        expires_in = int(token_data.get("expires_in") or 3600)
-        if not access_token or not refresh_token:
-            raise web.HTTPBadRequest(text=json.dumps({"error": "Missing access_token or refresh_token from Sony"}), content_type="application/json")
+            access_token = (token_data.get("access_token") or "").strip()
+            refresh_token = (token_data.get("refresh_token") or "").strip()
+            expires_in = int(token_data.get("expires_in") or 3600)
+            if not access_token or not refresh_token:
+                raise _json_error(web.HTTPBadRequest, "Missing access_token or refresh_token from Sony")
 
-        auth_only = {"Authorization": headers["Authorization"]}
-        async with http.get(f"{PSN_TOKEN_URL}/{quote(access_token)}", headers=auth_only) as resp:
-            if resp.status != 200:
-                raise web.HTTPBadRequest(text=json.dumps({"error": f"Sony account lookup failed ({resp.status})"}), content_type="application/json")
-            account_info = await resp.json()
+            auth_only = {"Authorization": headers["Authorization"]}
+            async with client.get(f"{PSN_TOKEN_URL}/{quote(access_token, safe='')}", headers=auth_only) as resp:
+                if resp.status != 200:
+                    raise _json_error(web.HTTPBadRequest, f"Sony account lookup failed ({resp.status})")
+                account_info = await resp.json()
+        except web.HTTPException:
+            raise
+        except (ClientError, asyncio.TimeoutError, ValueError) as exc:
+            log.warning("Sony OAuth exchange error: %s", exc)
+            raise _json_error(web.HTTPBadGateway, "Sony OAuth request failed") from exc
+    finally:
+        if own_http:
+            await client.close()
 
     user_id = account_info.get("user_id")
     if user_id is None:
-        raise web.HTTPBadRequest(text=json.dumps({"error": "Sony user_id missing"}), content_type="application/json")
+        raise _json_error(web.HTTPBadRequest, "Sony user_id missing")
 
-    psn_account_id = base64.b64encode(int(user_id).to_bytes(8, "little")).decode("ascii")
+    psn_account_id = _encode_psn_account_id(user_id)
     return access_token, refresh_token, expires_in, psn_account_id
 
 
@@ -290,6 +382,11 @@ def _supabase_cfg() -> tuple[str, str]:
     url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
     key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
     return url, key
+
+
+def _is_supabase_configured() -> bool:
+    sb_url, sb_key = _supabase_cfg()
+    return bool(sb_url and sb_key)
 
 
 def _supabase_headers(service_key: str, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -301,10 +398,6 @@ def _supabase_headers(service_key: str, extra: dict[str, str] | None = None) -> 
     if extra:
         h.update(extra)
     return h
-
-
-def _json_error(exc_cls: type[web.HTTPException], message: str) -> web.HTTPException:
-    return exc_cls(text=json.dumps({"error": message}), content_type="application/json")
 
 
 def _require_supabase_cfg() -> tuple[str, str]:
@@ -333,16 +426,28 @@ def _b64url_decode(segment: str) -> bytes:
     return base64.urlsafe_b64decode(padded.encode("ascii"))
 
 
-def _prune_revoked_bookings(now: float) -> None:
-    expired = [bid for bid, exp in REVOKED_BOOKINGS.items() if exp <= now]
-    for bid in expired:
-        REVOKED_BOOKINGS.pop(bid, None)
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Invalid JSON numeric constant: {token}")
+
+
+def _prune_revoked_maps(now: float) -> None:
+    for mapping in (REVOKED_BOOKINGS, REVOKED_CONSOLES):
+        expired = [key for key, exp in mapping.items() if exp <= now]
+        for key in expired:
+            mapping.pop(key, None)
 
 
 def _is_booking_revoked(booking_id: str, now: float | None = None) -> bool:
     current = time.time() if now is None else now
-    _prune_revoked_bookings(current)
+    _prune_revoked_maps(current)
     exp = REVOKED_BOOKINGS.get(booking_id)
+    return exp is not None and exp > current
+
+
+def _is_console_revoked(console_id: str, now: float | None = None) -> bool:
+    current = time.time() if now is None else now
+    _prune_revoked_maps(current)
+    exp = REVOKED_CONSOLES.get(console_id)
     return exp is not None and exp > current
 
 
@@ -362,8 +467,8 @@ def verify_stream_token(token: str, secret: str, now: float | None = None) -> di
         actual_sig = _b64url_decode(sig_b64)
         if not hmac.compare_digest(actual_sig, expected_sig):
             raise _json_error(web.HTTPUnauthorized, "Invalid stream token signature")
-        header = json.loads(_b64url_decode(hdr_b64).decode("utf-8"))
-        claims = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        header = json.loads(_b64url_decode(hdr_b64).decode("utf-8"), parse_constant=_reject_json_constant)
+        claims = json.loads(_b64url_decode(payload_b64).decode("utf-8"), parse_constant=_reject_json_constant)
     except web.HTTPException:
         raise
     except Exception:
@@ -380,14 +485,14 @@ def verify_stream_token(token: str, secret: str, now: float | None = None) -> di
             raise _json_error(web.HTTPUnauthorized, f"Missing stream token claim: {field_name}")
 
     exp = claims.get("exp")
-    if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool) or not math.isfinite(float(exp)):
         raise _json_error(web.HTTPUnauthorized, "Invalid stream token exp")
 
     current = time.time() if now is None else now
     if float(exp) <= current:
         raise _json_error(web.HTTPUnauthorized, "Stream token expired")
 
-    if _is_booking_revoked(claims["bookingId"], current):
+    if _is_booking_revoked(claims["bookingId"], current) or _is_console_revoked(claims["consoleId"], current):
         raise _json_error(web.HTTPUnauthorized, "Stream token revoked")
 
     return claims
@@ -396,93 +501,210 @@ def verify_stream_token(token: str, secret: str, now: float | None = None) -> di
 async def _verify_supabase_user(http: ClientSession, sb_url: str, sb_key: str, user_jwt: str) -> str:
     anon_key = os.getenv("SUPABASE_ANON_KEY", "").strip() or sb_key
     user_headers = {"apikey": anon_key, "Authorization": f"Bearer {user_jwt}"}
-    async with http.get(f"{sb_url}/auth/v1/user", headers=user_headers) as resp:
-        if resp.status != 200:
-            body = await resp.text()
-            log.warning("Supabase /auth/v1/user failed (%s): %s", resp.status, body[:300])
-            raise _json_error(
-                web.HTTPUnauthorized,
-                f"Invalid Supabase user token (status={resp.status})",
-            )
-        user_data = await resp.json()
+    try:
+        async with http.get(f"{sb_url}/auth/v1/user", headers=user_headers) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                log.warning("Supabase /auth/v1/user failed (%s): %s", resp.status, body[:300])
+                raise _json_error(
+                    web.HTTPUnauthorized,
+                    f"Invalid Supabase user token (status={resp.status})",
+                )
+            user_data = await resp.json()
+    except web.HTTPException:
+        raise
+    except (ClientError, asyncio.TimeoutError, ValueError) as exc:
+        log.warning("Supabase /auth/v1/user error: %s", exc)
+        raise _json_error(web.HTTPBadGateway, "Supabase user verification failed") from exc
     user_id = str(user_data.get("id") or "").strip()
     if not user_id:
         raise _json_error(web.HTTPUnauthorized, "Supabase user id missing")
     return user_id
 
 
-async def resolve_console_psn_credentials(console_id: str) -> tuple[str, str]:
-    """Fetch & refresh PSN credentials for a specific console_id from Supabase."""
-    sb_url, sb_key = _supabase_cfg()
-    if not sb_url or not sb_key:
-        raise web.HTTPInternalServerError(text=json.dumps({"error": "Supabase is not configured"}), content_type="application/json")
+def _first_non_empty(*values) -> str:
+    for val in values:
+        s = str(val or "").strip()
+        if s:
+            return s
+    return ""
 
-    async with ClientSession(timeout=ClientTimeout(total=15)) as http:
-        q = f"{sb_url}/rest/v1/console_psn_tokens?console_id=eq.{quote(console_id)}&select=psn_access_token,psn_refresh_token,psn_account_id,expires_at"
-        async with http.get(q, headers=_supabase_headers(sb_key)) as resp:
-            if resp.status != 200:
-                raise web.HTTPBadGateway(text=json.dumps({"error": f"Supabase token lookup failed ({resp.status})"}), content_type="application/json")
-            rows = await resp.json()
+
+async def resolve_console_credentials(
+    console_id: str,
+    http: ClientSession | None = None,
+) -> ConsoleCredentials:
+    """Resolve credentials for console_id from Supabase (with .env per-field fallback) or pure .env local fallback."""
+    env_device_name = os.getenv("PSN_DEVICE_NAME", "").strip()
+    env_device_uid = os.getenv("PSN_DEVICE_UID", "").strip()
+    env_ps5_host = os.getenv("PS5_HOST", "").strip()
+    env_regist_key = os.getenv("PS5_REGIST_KEY", "").strip()
+    env_wakeup_key = os.getenv("PS5_WAKEUP_KEY", "").strip()
+    env_morning = os.getenv("PS5_MORNING", "").strip()
+
+    if not _is_supabase_configured():
+        psn_account_id = os.getenv("PSN_ACCOUNT_ID", "").strip()
+        psn_token = await ensure_psn_access_token(http=http) if psn_account_id else ""
+        if psn_token and psn_account_id:
+            return ConsoleCredentials(
+                psn_token=psn_token,
+                psn_account_id=psn_account_id,
+                psn_device_name=env_device_name,
+                psn_device_uid=env_device_uid,
+                ps5_host=env_ps5_host,
+                regist_key=env_regist_key,
+                wakeup_key=env_wakeup_key,
+                morning=env_morning,
+                source="env-psn",
+            )
+        if env_ps5_host and env_regist_key:
+            return ConsoleCredentials(
+                ps5_host=env_ps5_host,
+                regist_key=env_regist_key,
+                wakeup_key=env_wakeup_key or env_regist_key,
+                morning=env_morning,
+                source="env-local",
+            )
+        raise _json_error(
+            web.HTTPInternalServerError,
+            "Supabase is not configured and no local .env PS5/PSN credentials are set",
+        )
+
+    sb_url, sb_key = _require_supabase_cfg()
+    encoded_cid = quote(console_id, safe="")
+    own_http = http is None
+    client = http or ClientSession(timeout=ClientTimeout(total=15))
+    try:
+        q = f"{sb_url}/rest/v1/console_psn_tokens?console_id=eq.{encoded_cid}&select=*&limit=1"
+        try:
+            async with client.get(q, headers=_supabase_headers(sb_key)) as resp:
+                if resp.status != 200:
+                    raise _json_error(web.HTTPBadGateway, f"Supabase token lookup failed ({resp.status})")
+                rows = await resp.json()
+        except web.HTTPException:
+            raise
+        except (ClientError, asyncio.TimeoutError, ValueError) as exc:
+            raise _json_error(web.HTTPBadGateway, "Supabase token lookup failed") from exc
+
+        console_row: dict = {}
+        try:
+            cq = f"{sb_url}/rest/v1/consoles?id=eq.{encoded_cid}&select=*&limit=1"
+            async with client.get(cq, headers=_supabase_headers(sb_key)) as cresp:
+                if cresp.status == 200:
+                    crows = await cresp.json()
+                    if isinstance(crows, list) and crows:
+                        console_row = crows[0] if isinstance(crows[0], dict) else {}
+        except Exception as exc:
+            log.debug("Optional consoles metadata lookup skipped: %s", exc)
 
         if not rows:
-            raise web.HTTPNotFound(text=json.dumps({"error": "Console PSN tokens not found"}), content_type="application/json")
+            raise _json_error(web.HTTPNotFound, "Console PSN tokens not found")
 
-        row = rows[0]
+        row = rows[0] if isinstance(rows[0], dict) else {}
         access_token = (row.get("psn_access_token") or "").strip()
         refresh_token = (row.get("psn_refresh_token") or "").strip()
         account_id = (row.get("psn_account_id") or "").strip()
         expires_at = _parse_expires_at(row.get("expires_at"))
 
         if not account_id:
-            raise web.HTTPBadRequest(text=json.dumps({"error": "Console psn_account_id missing"}), content_type="application/json")
+            raise _json_error(web.HTTPBadRequest, "Console psn_account_id missing")
 
         now = time.time()
-        if (not access_token or now >= (expires_at - 120)) and refresh_token:
-            refreshed = await _sony_refresh_token(refresh_token)
-            if refreshed and refreshed.get("access_token"):
-                access_token = refreshed["access_token"].strip()
-                refresh_token = (refreshed.get("refresh_token") or refresh_token).strip()
-                expires_in = int(refreshed.get("expires_in") or 3600)
-                patch_body = {
-                    "psn_access_token": access_token,
-                    "psn_refresh_token": refresh_token,
-                    "expires_at": _iso_utc(time.time() + expires_in),
-                }
-                patch_url = f"{sb_url}/rest/v1/console_psn_tokens?console_id=eq.{quote(console_id)}"
-                async with http.patch(patch_url, headers=_supabase_headers(sb_key, {"Prefer": "return=minimal"}), json=patch_body) as presp:
-                    if presp.status >= 400:
-                        log.warning("Failed to update refreshed token in Supabase (%s)", presp.status)
+        is_expired = (not access_token) or (expires_at > 0 and now >= expires_at)
+        needs_refresh = (not access_token) or (expires_at == 0.0 and bool(refresh_token)) or (
+            expires_at > 0 and now >= (expires_at - 120)
+        )
+
+        if needs_refresh:
+            if not refresh_token:
+                if is_expired:
+                    raise _json_error(web.HTTPBadGateway, "PSN access token expired and no refresh token is stored")
+            else:
+                refreshed = await _sony_refresh_token(refresh_token, http=client)
+                if not refreshed or not (refreshed.get("access_token") or "").strip():
+                    if is_expired or not access_token:
+                        raise _json_error(web.HTTPBadGateway, "Unable to refresh expired PSN access token")
+                else:
+                    access_token = refreshed["access_token"].strip()
+                    new_refresh = (refreshed.get("refresh_token") or refresh_token).strip()
+                    expires_in = int(refreshed.get("expires_in") or 3600)
+                    patch_body = {
+                        "psn_access_token": access_token,
+                        "psn_refresh_token": new_refresh,
+                        "expires_at": _iso_utc(time.time() + expires_in),
+                    }
+                    patch_url = f"{sb_url}/rest/v1/console_psn_tokens?console_id=eq.{encoded_cid}"
+                    async with client.patch(
+                        patch_url,
+                        headers=_supabase_headers(sb_key, {"Prefer": "return=minimal"}),
+                        json=patch_body,
+                    ) as presp:
+                        if presp.status >= 400:
+                            log.error("Failed to persist refreshed PSN token in Supabase (%s)", presp.status)
+                            if new_refresh != refresh_token:
+                                raise _json_error(
+                                    web.HTTPBadGateway,
+                                    "Failed to persist rotated PSN refresh token",
+                                )
 
         if not access_token:
-            raise web.HTTPBadGateway(text=json.dumps({"error": "Unable to obtain valid PSN access token"}), content_type="application/json")
+            raise _json_error(web.HTTPBadGateway, "Unable to obtain valid PSN access token")
 
-        return access_token, account_id
+        return ConsoleCredentials(
+            psn_token=access_token,
+            psn_account_id=account_id,
+            psn_device_name=_first_non_empty(
+                row.get("psn_device_name"),
+                console_row.get("psn_device_name"),
+                env_device_name,
+            ),
+            psn_device_uid=_first_non_empty(
+                row.get("device_uid"),
+                row.get("psn_device_uid"),
+                console_row.get("device_uid"),
+                env_device_uid,
+            ),
+            ps5_host=_first_non_empty(console_row.get("host"), console_row.get("ps5_host"), env_ps5_host),
+            regist_key=_first_non_empty(row.get("regist_key"), console_row.get("regist_key"), env_regist_key),
+            wakeup_key=_first_non_empty(row.get("wakeup_key"), env_wakeup_key),
+            morning=_first_non_empty(row.get("morning"), console_row.get("morning"), env_morning),
+            source="supabase",
+        )
+    finally:
+        if own_http:
+            await client.close()
 
 
-async def ensure_psn_access_token() -> str:
-    """Return a valid PSN OAuth access token, refreshing via PSN_REFRESH_TOKEN when needed."""
+async def resolve_console_psn_credentials(console_id: str) -> tuple[str, str]:
+    """Backward-compatible wrapper returning (psn_access_token, psn_account_id)."""
+    creds = await resolve_console_credentials(console_id)
+    return creds.psn_token, creds.psn_account_id
+
+
+async def ensure_psn_access_token(http: ClientSession | None = None) -> str:
+    """Return a valid PSN OAuth access token from state/.env, refreshing via PSN_REFRESH_TOKEN when needed."""
     async with _PSN_TOKEN_LOCK:
         state = _load_psn_token_state()
-        access_token = state.get("access_token") or os.getenv("PSN_OAUTH_TOKEN", "").strip()
-        refresh_token = state.get("refresh_token") or os.getenv("PSN_REFRESH_TOKEN", "").strip()
+        access_token = (state.get("access_token") or os.getenv("PSN_OAUTH_TOKEN", "")).strip()
+        refresh_token = (state.get("refresh_token") or os.getenv("PSN_REFRESH_TOKEN", "")).strip()
         expires_at = float(state.get("expires_at") or 0.0)
 
         now = time.time()
-        # Refresh if missing access token, or if refresh_token is available and token is untracked/expiring
+        is_expired = (not access_token) or (expires_at > 0 and now >= expires_at)
         needs_refresh = (not access_token) or (bool(refresh_token) and now >= (expires_at - 120))
         if not needs_refresh:
             return access_token
 
         if not refresh_token:
-            return access_token
+            return "" if is_expired else access_token
 
-        data = await _sony_refresh_token(refresh_token)
+        data = await _sony_refresh_token(refresh_token, http=http)
         if not data:
-            return access_token
+            return "" if is_expired else access_token
 
         new_access = (data.get("access_token") or "").strip()
         if not new_access:
-            return access_token
+            return "" if is_expired else access_token
 
         new_refresh = (data.get("refresh_token") or refresh_token).strip()
         expires_in = int(data.get("expires_in") or 3600)
@@ -518,6 +740,9 @@ def build_ice_servers(token_exp: float | None = None, user_id: str = "") -> list
     else:
         username = os.getenv("TURN_USERNAME", "").strip()
         credential = os.getenv("TURN_CREDENTIAL", "").strip()
+        if username == "change_me" or credential == "change_me":
+            username = ""
+            credential = ""
 
     for key in ("TURN_URL", "TURNS_URL"):
         url = os.getenv(key, "").strip()
@@ -544,25 +769,41 @@ def to_rtc_ice_servers(raw_servers: list[dict]) -> list[RTCIceServer]:
     ]
 
 
-def _push_latest(queue: asyncio.Queue, item) -> None:
+def _push_latest(queue: asyncio.Queue, item) -> bool:
+    """Enqueue item after dropping oldest entry when full; returns True if an existing item was evicted."""
+    evicted = False
     if queue.full():
         try:
             queue.get_nowait()
+            evicted = True
         except asyncio.QueueEmpty:
             pass
     try:
         queue.put_nowait(item)
     except asyncio.QueueFull:
         pass
+    return evicted
+
+
+def _finite_float(val, default: float = 0.0) -> float:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) else default
 
 
 def _clamp_i16(val: float) -> int:
-    scaled = int(round(max(-1.0, min(1.0, float(val))) * 32767))
+    f = _finite_float(val, 0.0)
+    scaled = int(round(max(-1.0, min(1.0, f)) * 32767))
     return max(-32767, min(32767, scaled))
 
 
 def _clamp_u8(val: float) -> int:
-    scaled = int(round(max(0.0, min(1.0, float(val))) * 255))
+    f = _finite_float(val, 0.0)
+    scaled = int(round(max(0.0, min(1.0, f)) * 255))
     return max(0, min(255, scaled))
 
 
@@ -652,44 +893,65 @@ def _split_annexb_nalus(data: bytes) -> list[bytes]:
 
 
 def _inject_sdp_video_bitrate(sdp: str, min_bps: int, target_bps: int, max_bps: int) -> str:
+    """Inject RFC 4566-ordered b=AS: (before a= attributes) and x-google bitrate params on H.264 fmtp."""
     min_kbps = max(100, min_bps // 1000)
     start_kbps = max(min_kbps, target_bps // 1000)
     max_kbps = max(start_kbps, max_bps // 1000)
     lines = sdp.splitlines()
+
+    # Collect H.264 payload types across the m=video section first.
+    h264_pts: set[str] = set()
+    in_video = False
+    for line in lines:
+        if line.startswith("m=video "):
+            in_video = True
+            continue
+        if line.startswith("m="):
+            if in_video:
+                break
+            continue
+        if in_video:
+            m = re.match(r"^a=rtpmap:(\d+)\s+H264/", line, re.IGNORECASE)
+            if m:
+                h264_pts.add(m.group(1))
+
     out: list[str] = []
     in_video = False
-    has_b_as = False
-    h264_pts: set[str] = set()
+    b_as_written = False
+    bitrate_params = (
+        f"x-google-min-bitrate={min_kbps}"
+        f";x-google-start-bitrate={start_kbps}"
+        f";x-google-max-bitrate={max_kbps}"
+    )
 
     for line in lines:
         if line.startswith("m=video "):
             in_video = True
-            has_b_as = False
+            b_as_written = False
             out.append(line)
             continue
         if line.startswith("m=") and not line.startswith("m=video "):
-            if in_video and not has_b_as:
+            if in_video and not b_as_written:
                 out.append(f"b=AS:{max_kbps}")
+                b_as_written = True
             in_video = False
         if in_video:
             if line.startswith("b=AS:"):
-                has_b_as = True
+                b_as_written = True
                 out.append(f"b=AS:{max_kbps}")
                 continue
-            m = re.match(r"^a=rtpmap:(\d+)\s+H264/", line, re.IGNORECASE)
-            if m:
-                h264_pts.add(m.group(1))
+            if line.startswith(("k=", "a=")) and not b_as_written:
+                out.append(f"b=AS:{max_kbps}")
+                b_as_written = True
             if line.startswith("a=fmtp:"):
-                pt = line[7:].split(" ", 1)[0]
+                parts = line[7:].split(" ", 1)
+                pt = parts[0]
+                params = parts[1].strip() if len(parts) > 1 else ""
                 if pt in h264_pts and "x-google-max-bitrate" not in line:
-                    line = (
-                        f"{line};x-google-min-bitrate={min_kbps}"
-                        f";x-google-start-bitrate={start_kbps}"
-                        f";x-google-max-bitrate={max_kbps}"
-                    )
+                    line = f"a=fmtp:{pt} {params};{bitrate_params}" if params else f"a=fmtp:{pt} {bitrate_params}"
         out.append(line)
 
-    if in_video and not has_b_as:
+    if in_video and not b_as_written:
         out.append(f"b=AS:{max_kbps}")
     suffix = "\r\n" if "\r\n" in sdp else "\n"
     return suffix.join(out) + (suffix if sdp.endswith(("\n", "\r\n")) else "")
@@ -702,7 +964,7 @@ def translate_chiaki_stderr(line: str) -> dict | None:
         return {
             "type": "STATUS",
             "stage": "console_found",
-            "message": "تم العثور على جهاز PlayStation...",
+            "message": "تم العثور على جهاز PlayStation",
             "progress": 35,
         }
     if (
@@ -713,14 +975,14 @@ def translate_chiaki_stderr(line: str) -> dict | None:
         return {
             "type": "STATUS",
             "stage": "waking",
-            "message": "جاري إيقاظ الجهاز والتواصل مع سيرفرات سوني...",
+            "message": "جاري إيقاظ الجهاز والتواصل مع سيرفرات سوني",
             "progress": 55,
         }
     if "ctrl connected" in low or "punching hole" in low:
         return {
             "type": "STATUS",
             "stage": "opening_stream",
-            "message": "جاري فتح مسار البث المباشر...",
+            "message": "جاري فتح مسار البث المباشر",
             "progress": 80,
         }
     if (
@@ -748,7 +1010,7 @@ def translate_chiaki_stderr(line: str) -> dict | None:
 
 
 class ChiakiSession:
-    """Manages chiaki-bridge (libchiaki) subprocess, A/V decoding, status events, and gamepad input."""
+    """Manages chiaki-bridge (libchiaki) subprocess, A/V decoding/passthrough, status events, and gamepad input."""
 
     def __init__(
         self,
@@ -757,15 +1019,27 @@ class ChiakiSession:
         quality: str = "balanced",
         allow_ps_button: bool = False,
         auto_open_game: bool = True,
+        *,
+        psn_device_name: str = "",
+        psn_device_uid: str = "",
+        ps5_host: str = "",
+        regist_key: str = "",
+        wakeup_key: str = "",
+        morning: str = "",
+        on_fatal=None,
     ) -> None:
         self.proc: asyncio.subprocess.Process | None = None
         self.psn_token = psn_token.strip() or os.getenv("PSN_OAUTH_TOKEN", "").strip()
         self.psn_refresh_token = "" if psn_token else os.getenv("PSN_REFRESH_TOKEN", "").strip()
         self.psn_account_id = psn_account_id.strip() or os.getenv("PSN_ACCOUNT_ID", "").strip()
+        self.psn_device_name = psn_device_name.strip() or os.getenv("PSN_DEVICE_NAME", "").strip()
+        self.psn_device_uid = psn_device_uid.strip() or os.getenv("PSN_DEVICE_UID", "").strip()
         self._explicit_psn = bool(psn_token.strip() and psn_account_id.strip())
-        self.ps5_host = os.getenv("PS5_HOST", "").strip()
-        self.regist_key = os.getenv("PS5_REGIST_KEY", "").strip()
-        self.wakeup_key = os.getenv("PS5_WAKEUP_KEY", "").strip()
+        self.ps5_host = ps5_host.strip() or os.getenv("PS5_HOST", "").strip()
+        self.regist_key = regist_key.strip() or os.getenv("PS5_REGIST_KEY", "").strip()
+        self.wakeup_key = wakeup_key.strip() or os.getenv("PS5_WAKEUP_KEY", "").strip()
+        self.morning = morning.strip() or os.getenv("PS5_MORNING", "").strip()
+        self._on_fatal = on_fatal
 
         self.quality_name, self.quality_cfg = resolve_quality_preset(quality)
         self.allow_ps_button = bool(allow_ps_button)
@@ -778,7 +1052,9 @@ class ChiakiSession:
         self.effective_chiaki_bitrate_kbps = self._resolve_chiaki_bitrate_kbps()
 
         self.video_queue: asyncio.Queue[VideoFrame | Packet] = asyncio.Queue(maxsize=1)
-        self.audio_queue: asyncio.Queue[AudioFrame] = asyncio.Queue(maxsize=20)
+        self.audio_queue: asyncio.Queue[AudioFrame] = asyncio.Queue(maxsize=4)
+        self.clock_start = time.monotonic()
+
         self._tasks: list[asyncio.Task] = []
         self._startup_timeout_task: asyncio.Task | None = None
         self._auto_open_task: asyncio.Task | None = None
@@ -793,6 +1069,7 @@ class ChiakiSession:
         self._cached_pps: bytes | None = None
         self._emitted_first_au = False
         self._queued_is_keyframe = False
+        self._last_idr_req_ts = 0.0
 
         self._video_decoder = None
         if not self.h264_passthrough:
@@ -824,11 +1101,34 @@ class ChiakiSession:
         except Exception:
             pass
 
+    def _drain_video_queue(self) -> None:
+        while not self.video_queue.empty():
+            try:
+                self.video_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        self._queued_is_keyframe = False
+
     def set_h264_passthrough(self, enabled: bool) -> None:
         want = bool(enabled) and _is_h264_passthrough_enabled(self.chiaki_codec)
+        if want != self.h264_passthrough:
+            self._drain_video_queue()
         if not want:
             self._ensure_video_decoder()
         self.h264_passthrough = want
+        self.effective_chiaki_bitrate_kbps = self._resolve_chiaki_bitrate_kbps()
+
+    def request_keyframe(self, min_interval_sec: float = 1.0) -> None:
+        now = time.monotonic()
+        if (now - self._last_idr_req_ts) < min_interval_sec:
+            return
+        if not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
+            return
+        self._last_idr_req_ts = now
+        try:
+            self.proc.stdin.write(b"K\n")
+        except Exception:
+            pass
 
     def _emit_status(self, event: dict) -> None:
         if event.get("type") == "STREAM_READY":
@@ -849,22 +1149,35 @@ class ChiakiSession:
                 except Exception:
                     pass
 
-    def attach_status_channel(self, channel) -> None:
-        self._status_channels.append(channel)
+        if event.get("type") == "STREAM_FAILED" and callable(self._on_fatal):
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._on_fatal(event.get("stage", "failed")))
+            except RuntimeError:
+                pass
 
-        def _flush() -> None:
+    def attach_status_channel(self, channel) -> None:
+        def _flush_and_register() -> None:
             for ev in list(self._status_history):
                 try:
                     channel.send(json.dumps(ev, ensure_ascii=False))
                 except Exception:
-                    break
+                    return
+            if channel not in self._status_channels:
+                self._status_channels.append(channel)
+
+        if hasattr(channel, "on"):
+            @channel.on("close")
+            def _on_close() -> None:
+                if channel in self._status_channels:
+                    self._status_channels.remove(channel)
 
         if getattr(channel, "readyState", None) == "open":
-            _flush()
+            _flush_and_register()
         elif hasattr(channel, "on"):
             @channel.on("open")
             def _on_open() -> None:
-                _flush()
+                _flush_and_register()
 
     async def _startup_watchdog(self) -> None:
         timeout_sec = float(os.getenv("STREAM_CONNECT_TIMEOUT_SEC", "45"))
@@ -885,7 +1198,6 @@ class ChiakiSession:
             await asyncio.sleep(delay)
             if self._stopping or self._stream_failed or not self._stream_ready or self._saw_manual_input:
                 return
-            # Send a single short Cross (X) press so a highlighted game on PS5 home launches automatically
             self.send_gamepad({"btns": [1]}, mark_manual=False)
             await asyncio.sleep(0.12)
             if not self._stopping and not self._saw_manual_input:
@@ -893,28 +1205,58 @@ class ChiakiSession:
         except asyncio.CancelledError:
             pass
 
+    def _build_child_env(self, has_psn: bool, fresh_token: str) -> dict[str, str]:
+        env: dict[str, str] = {}
+        for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"):
+            val = os.getenv(key)
+            if val:
+                env[key] = val
+        env["CHIAKI_RESOLUTION"] = str(self.quality_cfg["resolution"])
+        env["CHIAKI_FPS"] = str(self.quality_cfg["fps"])
+        env["CHIAKI_BITRATE"] = str(self.effective_chiaki_bitrate_kbps)
+        env["CHIAKI_CODEC"] = self.chiaki_codec
+        env["CHIAKI_AUDIO_BUFFER_SIZE"] = os.getenv("CHIAKI_AUDIO_BUFFER_SIZE", "19200")
+
+        if has_psn:
+            env["PSN_OAUTH_TOKEN"] = fresh_token
+            env["PSN_ACCOUNT_ID"] = self.psn_account_id
+            if self.psn_device_name:
+                env["PSN_DEVICE_NAME"] = self.psn_device_name
+            if self.psn_device_uid:
+                env["PSN_DEVICE_UID"] = self.psn_device_uid
+        else:
+            env["PS5_HOST"] = self.ps5_host
+            env["PS5_REGIST_KEY"] = self.regist_key
+            if self.morning:
+                env["PS5_MORNING"] = self.morning
+        return env
+
     async def start(self) -> None:
         bridge_bin = shutil.which("chiaki-bridge")
         has_psn = bool((self.psn_token or self.psn_refresh_token) and self.psn_account_id)
         has_local = bool(self.ps5_host and self.regist_key)
         if not bridge_bin or (not has_psn and not has_local):
-            log.info("chiaki-bridge standby (set PSN_OAUTH_TOKEN/PSN_REFRESH_TOKEN+PSN_ACCOUNT_ID or PS5_HOST+PS5_REGIST_KEY)")
+            msg = (
+                "محرك chiaki-bridge غير مثبت على الخادم."
+                if not bridge_bin
+                else "بيانات ربط الجهاز غير مكتملة لبدء البث."
+            )
+            log.warning("chiaki-bridge cannot start (bin=%s, has_psn=%s, has_local=%s)", bool(bridge_bin), has_psn, has_local)
+            self._emit_status({
+                "type": "STREAM_FAILED",
+                "stage": "config_error",
+                "message": msg,
+            })
             return
 
         self._emit_status({
             "type": "STATUS",
             "stage": "starting",
-            "message": "جاري البحث عن جهاز PlayStation...",
+            "message": "جاري البحث عن جهاز PlayStation",
             "progress": 15,
         })
 
-        child_env = os.environ.copy()
-        child_env["CHIAKI_RESOLUTION"] = str(self.quality_cfg["resolution"])
-        child_env["CHIAKI_FPS"] = str(self.quality_cfg["fps"])
-        child_env["CHIAKI_BITRATE"] = str(self.effective_chiaki_bitrate_kbps)
-        child_env["CHIAKI_CODEC"] = self.chiaki_codec
-        child_env["CHIAKI_AUDIO_BUFFER_SIZE"] = os.getenv("CHIAKI_AUDIO_BUFFER_SIZE", "19200")
-
+        fresh_token = ""
         if has_psn:
             fresh_token = self.psn_token if self._explicit_psn else await ensure_psn_access_token()
             if not fresh_token:
@@ -925,13 +1267,14 @@ class ChiakiSession:
                     "message": "تعذر تجديد رمز ربط PSN الخاص بالجهاز. يرجى إعادة ربط الحساب من لوحة المؤجّر.",
                 })
                 return
-            child_env["PSN_OAUTH_TOKEN"] = fresh_token
-            child_env["PSN_ACCOUNT_ID"] = self.psn_account_id
+
+        child_env = self._build_child_env(has_psn, fresh_token)
 
         if not has_psn and has_local:
             chiaki_cli = shutil.which("chiaki") or shutil.which("chiaki-cli")
             wake_key = self.wakeup_key or self.regist_key
             if chiaki_cli and wake_key:
+                wake = None
                 try:
                     wake = await asyncio.create_subprocess_exec(
                         chiaki_cli,
@@ -945,6 +1288,13 @@ class ChiakiSession:
                         stderr=asyncio.subprocess.DEVNULL,
                     )
                     await asyncio.wait_for(wake.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    if wake and wake.returncode is None:
+                        try:
+                            wake.kill()
+                            await wake.wait()
+                        except ProcessLookupError:
+                            pass
                 except Exception as exc:
                     log.warning("chiaki wakeup skipped: %s", exc)
 
@@ -993,13 +1343,18 @@ class ChiakiSession:
                     break
                 decoded = line.decode("utf-8", errors="replace").rstrip()
                 self._handle_stderr_line(decoded)
-            if not self._stopping and not self._stream_ready and not self._stream_failed:
+            if not self._stopping and not self._stream_failed:
+                msg = (
+                    "انقطع البث المباشر من جهاز PlayStation."
+                    if self._stream_ready
+                    else "توقفت جلسة الاتصال بجهاز PlayStation قبل بدء البث. اضغط إعادة المحاولة."
+                )
                 self._emit_status({
                     "type": "STREAM_FAILED",
                     "stage": "process_exited",
-                    "message": "توقفت جلسة الاتصال بجهاز PlayStation قبل بدء البث. اضغط إعادة المحاولة.",
+                    "message": msg,
                 })
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ValueError, OSError):
             pass
 
     async def _read_stdout(self) -> None:
@@ -1009,6 +1364,14 @@ class ChiakiSession:
                 header = await self.proc.stdout.readexactly(5)
                 pkt_type = chr(header[0])
                 (length,) = struct.unpack("<I", header[1:5])
+                if length > MAX_BRIDGE_PACKET_BYTES:
+                    log.error("chiaki-bridge oversized packet (%s bytes); aborting stream", length)
+                    self._emit_status({
+                        "type": "STREAM_FAILED",
+                        "stage": "stream_corrupt",
+                        "message": "حدث خطأ في قراءة بيانات البث من الخادم.",
+                    })
+                    break
                 payload = await self.proc.stdout.readexactly(length) if length else b""
 
                 if pkt_type == "V":
@@ -1016,7 +1379,6 @@ class ChiakiSession:
                         self._passthrough_video(payload)
                     else:
                         self._decode_video(payload)
-                    # Yield so BridgeVideoTrack.recv() / RTP sender can consume the latest frame immediately.
                     await asyncio.sleep(0)
                 elif pkt_type == "A":
                     self._decode_audio(payload)
@@ -1061,6 +1423,7 @@ class ChiakiSession:
         has_pps = False
         has_idr = False
         has_vcl = False
+        starts_with_aud = (nalus[0][0] & 0x1F) == 9
         for nalu in nalus:
             nal_type = nalu[0] & 0x1F
             if nal_type == 7:
@@ -1078,15 +1441,26 @@ class ChiakiSession:
         if not has_vcl:
             return None, False
 
+        # Never emit leading P/B frames before an IDR keyframe has arrived.
+        if not self._emitted_first_au and not has_idr:
+            return None, False
+
         au_bytes = payload
-        if has_idr or not self._emitted_first_au:
+        if has_idr:
             prefix = bytearray()
             if not has_sps and self._cached_sps is not None:
                 prefix += b"\x00\x00\x00\x01" + self._cached_sps
             if not has_pps and self._cached_pps is not None:
                 prefix += b"\x00\x00\x00\x01" + self._cached_pps
             if prefix:
-                au_bytes = bytes(prefix) + payload
+                if starts_with_aud:
+                    rebuilt = bytearray(b"\x00\x00\x00\x01" + nalus[0])
+                    rebuilt += prefix
+                    for rem in nalus[1:]:
+                        rebuilt += b"\x00\x00\x00\x01" + rem
+                    au_bytes = bytes(rebuilt)
+                else:
+                    au_bytes = bytes(prefix) + payload
 
         self._emitted_first_au = True
         return au_bytes, has_idr
@@ -1097,8 +1471,12 @@ class ChiakiSession:
             return
         if self.video_queue.full() and self._queued_is_keyframe and not is_keyframe:
             # Preserve an unconsumed IDR keyframe rather than dropping it for a P-frame.
+            self.request_keyframe()
             return
-        _push_latest(self.video_queue, Packet(au_bytes))
+        was_keyframe = self._queued_is_keyframe
+        evicted = _push_latest(self.video_queue, Packet(au_bytes))
+        if evicted and not was_keyframe and not is_keyframe:
+            self.request_keyframe()
         self._queued_is_keyframe = is_keyframe
         self._mark_stream_ready()
 
@@ -1110,19 +1488,20 @@ class ChiakiSession:
                 _push_latest(self.video_queue, frame)
                 self._queued_is_keyframe = False
                 self._mark_stream_ready()
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("video decode skipped frame: %s", exc)
 
     def _decode_audio(self, payload: bytes) -> None:
         try:
             for frame in self._audio_decoder.decode(Packet(payload)):
                 for resampled in self._resampler.resample(frame):
                     _push_latest(self.audio_queue, resampled)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("audio decode skipped frame: %s", exc)
 
     def build_gamepad_mask(self, state: dict) -> int:
-        btns_arr = state.get("btns") or []
+        raw_btns = state.get("btns")
+        btns_arr = raw_btns if isinstance(raw_btns, list) else []
         mask = 0
         for idx, bit in GAMEPAD_BUTTON_MAP:
             if idx < len(btns_arr) and btns_arr[idx]:
@@ -1130,10 +1509,8 @@ class ChiakiSession:
         if state.get("touchpad"):
             mask |= CHIAKI_BUTTON_TOUCHPAD
         if not self.allow_ps_button:
-            # Mandatory backend block on PS (Home) and Share (Create) for renters
             mask &= ~(CHIAKI_BUTTON_PS | CHIAKI_BUTTON_SHARE)
         else:
-            # Even in Host Test Mode, block Share while permitting PS so host can launch games
             mask &= ~CHIAKI_BUTTON_SHARE
         return mask
 
@@ -1141,6 +1518,8 @@ class ChiakiSession:
         if mark_manual:
             self._saw_manual_input = True
         if not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
+            return
+        if not isinstance(state, dict):
             return
 
         mask = self.build_gamepad_mask(state)
@@ -1168,30 +1547,52 @@ class ChiakiSession:
         if self.proc and self.proc.returncode is None:
             if self.proc.stdin and not self.proc.stdin.is_closing():
                 self.proc.stdin.close()
-            self.proc.terminate()
+            try:
+                self.proc.terminate()
+            except ProcessLookupError:
+                pass
             try:
                 await asyncio.wait_for(self.proc.wait(), timeout=3.0)
             except asyncio.TimeoutError:
-                self.proc.kill()
+                if self.proc.returncode is None:
+                    try:
+                        self.proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        await asyncio.wait_for(self.proc.wait(), timeout=1.0)
+                    except (asyncio.TimeoutError, ProcessLookupError):
+                        pass
         self.proc = None
 
 
 class BridgeVideoTrack(MediaStreamTrack):
     kind = "video"
 
-    def __init__(self, session: ChiakiSession, width: int = 1280, height: int = 720, fps: int = 60) -> None:
+    def __init__(
+        self,
+        session: ChiakiSession,
+        width: int = 1280,
+        height: int = 720,
+        fps: int = 60,
+        h264_encoder: SessionH264Encoder | None = None,
+    ) -> None:
         super().__init__()
         self.session = session
         self.width = width
         self.height = height
         self.fps = fps
-        self._start: float | None = None
+        self._h264_encoder = h264_encoder
+        self._negotiated_h264 = True
+        self._start: float = session.clock_start
         self._pts = 0
         self._time_base = fractions.Fraction(1, 90000)
 
+    def set_negotiated_h264(self, is_h264: bool) -> None:
+        self._negotiated_h264 = bool(is_h264)
+
     def _make_black_frame(self) -> VideoFrame:
         frame = VideoFrame(width=self.width, height=self.height, format="yuv420p")
-        # Y=0, U=128, V=128 produces pure black in YUV420p (all-zero YUV renders bright green)
         for idx, plane in enumerate(frame.planes):
             fill_byte = b"\x00" if idx == 0 else b"\x80"
             plane.update(fill_byte * plane.buffer_size)
@@ -1199,8 +1600,6 @@ class BridgeVideoTrack(MediaStreamTrack):
 
     def _next_pts(self) -> int:
         now = time.monotonic()
-        if self._start is None:
-            self._start = now
         pts = int((now - self._start) * 90000)
         if pts <= self._pts:
             pts = self._pts + 1
@@ -1209,21 +1608,37 @@ class BridgeVideoTrack(MediaStreamTrack):
 
     async def recv(self) -> VideoFrame | Packet:
         while True:
+            if self.readyState != "live" or self.session._stopping or self.session._stream_failed:
+                raise MediaStreamError
             try:
-                item = await asyncio.wait_for(self.session.video_queue.get(), timeout=0.5)
+                item = await asyncio.wait_for(self.session.video_queue.get(), timeout=0.25)
                 self.session._queued_is_keyframe = False
                 break
             except asyncio.TimeoutError:
-                if (
-                    self.session.h264_passthrough
-                    and not self.session._stopping
-                    and getattr(self, "readyState", "live") == "live"
-                ):
-                    # Avoid triggering libx264 encoder initialization while waiting for H.264 packets.
+                if self.readyState != "live" or self.session._stopping or self.session._stream_failed:
+                    raise MediaStreamError
+                if self.session.h264_passthrough:
                     continue
                 item = self._make_black_frame()
                 break
+
         pts = self._next_pts()
+        if (
+            isinstance(item, VideoFrame)
+            and not self.session.h264_passthrough
+            and self._negotiated_h264
+            and self._h264_encoder is not None
+        ):
+            item.pts = pts
+            item.time_base = self._time_base
+            packets = self._h264_encoder.encode_frame(item)
+            if packets:
+                pkt = packets[0] if len(packets) == 1 else Packet(b"".join(bytes(p) for p in packets))
+                pkt.pts = pts
+                pkt.dts = pts
+                pkt.time_base = self._time_base
+                return pkt
+
         item.pts = pts
         if isinstance(item, Packet):
             item.dts = pts
@@ -1239,29 +1654,36 @@ class BridgeAudioTrack(MediaStreamTrack):
         self.session = session
         self.sample_rate = sample_rate
         self.samples = samples
-        self._start: float | None = None
+        self._frame_sec = samples / float(sample_rate)
+        self._start: float = session.clock_start
+        self._tick = 0
         self._pts = 0
         self._time_base = fractions.Fraction(1, sample_rate)
 
     async def recv(self) -> AudioFrame:
+        if self.readyState != "live" or self.session._stopping or self.session._stream_failed:
+            raise MediaStreamError
+
+        deadline = self._start + ((self._tick + 1) * self._frame_sec)
+        wait_sec = max(0.001, deadline - time.monotonic())
         try:
-            frame = await asyncio.wait_for(self.session.audio_queue.get(), timeout=0.025)
-            if self._start is None:
-                self._start = time.monotonic()
-            self._pts += frame.samples
+            frame = await asyncio.wait_for(self.session.audio_queue.get(), timeout=wait_sec)
             frame.pts = self._pts
             frame.time_base = self._time_base
+            self._pts += frame.samples
+            self._tick += 1
             return frame
         except asyncio.TimeoutError:
-            if self._start is None:
-                self._start = time.monotonic()
-            self._pts += self.samples
+            if self.readyState != "live" or self.session._stopping or self.session._stream_failed:
+                raise MediaStreamError
             frame = AudioFrame(format="s16", layout="stereo", samples=self.samples)
             frame.sample_rate = self.sample_rate
             frame.pts = self._pts
             frame.time_base = self._time_base
             for plane in frame.planes:
                 plane.update(bytes(plane.buffer_size))
+            self._pts += self.samples
+            self._tick += 1
             return frame
 
 
@@ -1277,6 +1699,9 @@ async def cors_middleware(request: web.Request, handler) -> web.StreamResponse:
             resp = await handler(request)
         except web.HTTPException as exc:
             resp = exc
+        except Exception as exc:
+            log.exception("Unhandled error on %s %s: %s", request.method, request.path, exc)
+            resp = web.json_response({"error": "Internal server error"}, status=500)
 
     if allowed:
         resp.headers["Access-Control-Allow-Origin"] = origin
@@ -1304,15 +1729,12 @@ class ActiveSession:
     channels: list = field(default_factory=list)
     expiry_task: asyncio.Task | None = None
     closed: bool = False
+    _closing_task: asyncio.Task | None = None
 
-    async def close(self, reason: str = "closed") -> None:
+    async def _close_inner(self, reason: str) -> None:
         if self.closed:
             return
         self.closed = True
-        if ACTIVE_BY_BOOKING.get(self.booking_id) is self:
-            ACTIVE_BY_BOOKING.pop(self.booking_id, None)
-        if ACTIVE_BY_CONSOLE.get(self.console_id) is self:
-            ACTIVE_BY_CONSOLE.pop(self.console_id, None)
         PEER_CONNECTIONS.discard(self.pc)
 
         current = asyncio.current_task()
@@ -1320,13 +1742,26 @@ class ActiveSession:
             self.expiry_task.cancel()
 
         log.info("Closing session booking=%s console=%s (%s)", self.booking_id, self.console_id, reason)
-        for ch in self.channels:
+        for ch in list(self.channels):
             try:
                 ch.close()
             except Exception:
                 pass
         await self.session.stop()
         await self.pc.close()
+        if ACTIVE_BY_BOOKING.get(self.booking_id) is self:
+            ACTIVE_BY_BOOKING.pop(self.booking_id, None)
+        if ACTIVE_BY_CONSOLE.get(self.console_id) is self:
+            ACTIVE_BY_CONSOLE.pop(self.console_id, None)
+
+    async def close(self, reason: str = "closed", *, lock_held: bool = False) -> None:
+        if self.closed:
+            return
+        if lock_held:
+            await self._close_inner(reason)
+            return
+        async with CONSOLE_LOCKS[self.console_id]:
+            await self._close_inner(reason)
 
 
 async def wait_ice_gathering(pc: RTCPeerConnection, timeout: float = 2.0) -> None:
@@ -1343,10 +1778,16 @@ async def wait_ice_gathering(pc: RTCPeerConnection, timeout: float = 2.0) -> Non
         await asyncio.wait_for(done.wait(), timeout=timeout)
     except asyncio.TimeoutError:
         pass
+    finally:
+        if hasattr(pc, "remove_listener"):
+            try:
+                pc.remove_listener("icegatheringstatechange", _on_ice)
+            except Exception:
+                pass
 
 
 async def handle_health(_: web.Request) -> web.Response:
-    return web.json_response({"status": "ok", "activePeers": len(PEER_CONNECTIONS)})
+    return web.json_response({"status": "ok", "activePeers": len(ACTIVE_BY_BOOKING)})
 
 
 async def handle_ice_config(request: web.Request) -> web.Response:
@@ -1358,80 +1799,80 @@ async def handle_ice_config(request: web.Request) -> web.Response:
 async def handle_psn_link(request: web.Request) -> web.Response:
     sb_url, sb_key = _require_supabase_cfg()
     user_jwt = _extract_bearer_jwt(request)
+    payload = await _read_json_dict(request)
 
-    try:
-        payload = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
-    if not isinstance(payload, dict):
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
-
-    console_id = str(payload.get("console_id") or "").strip()
+    console_id = _validate_id(payload.get("console_id"), "console_id")
     redirect_url = str(payload.get("redirect_url") or "").strip()
-    if not console_id or not redirect_url:
-        return web.json_response({"error": "Missing console_id or redirect_url"}, status=400)
+    if not redirect_url:
+        return web.json_response({"error": "Missing redirect_url"}, status=400)
 
     code = (parse_qs(urlparse(redirect_url).query).get("code") or [""])[0].strip()
     if not code:
         return web.json_response({"error": "Missing code in redirect_url"}, status=400)
 
-    async with ClientSession(timeout=ClientTimeout(total=15)) as http:
-        # 1. Verify Supabase user JWT
+    psn_device_name = str(payload.get("psn_device_name") or "").strip()
+    device_uid = str(payload.get("device_uid") or "").strip()
+
+    http, should_close = _get_http_session(getattr(request, "app", None))
+    encoded_cid = quote(console_id, safe="")
+    try:
         user_id = await _verify_supabase_user(http, sb_url, sb_key, user_jwt)
 
-        # 2. Verify console ownership
-        console_q = f"{sb_url}/rest/v1/consoles?id=eq.{quote(console_id, safe='')}&select=id,host_user_id"
-        async with http.get(console_q, headers=_supabase_headers(sb_key)) as resp:
-            if resp.status != 200:
-                return web.json_response({"error": "Failed to query consoles"}, status=502)
-            rows = await resp.json()
+        console_q = f"{sb_url}/rest/v1/consoles?id=eq.{encoded_cid}&select=id,host_user_id&limit=1"
+        try:
+            async with http.get(console_q, headers=_supabase_headers(sb_key)) as resp:
+                if resp.status != 200:
+                    return web.json_response({"error": "Failed to query consoles"}, status=502)
+                rows = await resp.json()
+        except (ClientError, asyncio.TimeoutError, ValueError):
+            return web.json_response({"error": "Failed to query consoles"}, status=502)
         if not rows:
             return web.json_response({"error": "Console not found"}, status=404)
         if str(rows[0].get("host_user_id") or "") != user_id:
             return web.json_response({"error": "Forbidden: not console owner"}, status=403)
 
-    # 3. Exchange Sony OAuth code for tokens & account_id
-    access_token, refresh_token, expires_in, psn_account_id = await _sony_exchange_code(code)
+        async with CONSOLE_LOCKS[console_id]:
+            access_token, refresh_token, expires_in, psn_account_id = await _sony_exchange_code(code, http=http)
 
-    # 4. Upsert into public.console_psn_tokens & mark console psn_linked = true
-    async with ClientSession(timeout=ClientTimeout(total=15)) as http:
-        upsert_url = f"{sb_url}/rest/v1/console_psn_tokens?on_conflict=console_id"
-        upsert_body = {
-            "console_id": console_id,
-            "psn_access_token": access_token,
-            "psn_refresh_token": refresh_token,
-            "psn_account_id": psn_account_id,
-            "expires_at": _iso_utc(time.time() + expires_in),
-        }
-        async with http.post(
-            upsert_url,
-            headers=_supabase_headers(sb_key, {"Prefer": "resolution=merge-duplicates,return=minimal"}),
-            json=upsert_body,
-        ) as resp:
-            if resp.status >= 400:
-                return web.json_response({"error": f"Failed to store PSN tokens ({resp.status})"}, status=502)
+            upsert_url = f"{sb_url}/rest/v1/console_psn_tokens?on_conflict=console_id"
+            upsert_body: dict = {
+                "console_id": console_id,
+                "psn_access_token": access_token,
+                "psn_refresh_token": refresh_token,
+                "psn_account_id": psn_account_id,
+                "expires_at": _iso_utc(time.time() + expires_in),
+            }
+            if psn_device_name:
+                upsert_body["psn_device_name"] = psn_device_name
+            if device_uid:
+                upsert_body["device_uid"] = device_uid
 
-        patch_url = f"{sb_url}/rest/v1/consoles?id=eq.{quote(console_id)}"
-        async with http.patch(
-            patch_url,
-            headers=_supabase_headers(sb_key, {"Prefer": "return=minimal"}),
-            json={"psn_linked": True},
-        ) as resp:
-            if resp.status >= 400:
-                return web.json_response({"error": f"Failed to update console status ({resp.status})"}, status=502)
+            async with http.post(
+                upsert_url,
+                headers=_supabase_headers(sb_key, {"Prefer": "resolution=merge-duplicates,return=minimal"}),
+                json=upsert_body,
+            ) as resp:
+                if resp.status >= 400:
+                    return web.json_response({"error": f"Failed to store PSN tokens ({resp.status})"}, status=502)
+
+            patch_url = f"{sb_url}/rest/v1/consoles?id=eq.{encoded_cid}"
+            async with http.patch(
+                patch_url,
+                headers=_supabase_headers(sb_key, {"Prefer": "return=minimal"}),
+                json={"psn_linked": True},
+            ) as resp:
+                if resp.status >= 400:
+                    return web.json_response({"error": f"Failed to update console status ({resp.status})"}, status=502)
+    finally:
+        if should_close:
+            await http.close()
 
     return web.json_response({"ok": True})
 
 
 async def handle_offer(request: web.Request) -> web.Response:
     claims = request["stream_claims"]
-
-    try:
-        payload = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
-    if not isinstance(payload, dict):
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    payload = await _read_json_dict(request)
 
     sdp = payload.get("sdp")
     sdp_type = payload.get("type")
@@ -1439,12 +1880,15 @@ async def handle_offer(request: web.Request) -> web.Response:
         return web.json_response({"error": "Missing sdp or type='offer'"}, status=400)
 
     is_host_test = bool(claims.get("isHostTest") is True)
-    booking_id = str(payload.get("booking_id") or "").strip()
-    if is_host_test and not booking_id:
-        booking_id = str(claims["bookingId"])
-    console_id = str(payload.get("console_id") or "").strip()
-    if not booking_id or not console_id:
+    raw_booking_id = str(payload.get("booking_id") or "").strip()
+    if is_host_test and not raw_booking_id:
+        raw_booking_id = str(claims["bookingId"])
+    raw_console_id = str(payload.get("console_id") or "").strip()
+    if not raw_booking_id or not raw_console_id:
         return web.json_response({"error": "Missing booking_id or console_id"}, status=400)
+
+    booking_id = _validate_id(raw_booking_id, "booking_id")
+    console_id = _validate_id(raw_console_id, "console_id")
 
     if claims["bookingId"] != booking_id or claims["consoleId"] != console_id:
         return web.json_response({"error": "Token scope does not match booking_id/console_id"}, status=403)
@@ -1452,120 +1896,188 @@ async def handle_offer(request: web.Request) -> web.Response:
     quality_name, quality_cfg = resolve_quality_preset(payload.get("quality"))
     auto_open_default = os.getenv("AUTO_OPEN_GAME", "1").strip().lower() not in ("0", "false", "no")
     auto_open_game = (
-        bool(payload.get("auto_open_game", auto_open_default))
+        _parse_bool_flag(payload.get("auto_open_game"), auto_open_default)
         and not is_host_test
     )
 
     token_exp = float(claims["exp"])
+    http, should_close = _get_http_session(getattr(request, "app", None))
 
-    async with CONSOLE_LOCKS[console_id]:
-        existing_console = ACTIVE_BY_CONSOLE.get(console_id)
-        if existing_console is not None and existing_console.booking_id != booking_id:
-            return web.json_response({"error": "Console already has an active session"}, status=409)
+    try:
+        async with CONSOLE_LOCKS[console_id]:
+            existing_console = ACTIVE_BY_CONSOLE.get(console_id)
+            if existing_console is not None and existing_console.booking_id != booking_id:
+                return web.json_response({"error": "Console already has an active session"}, status=409)
 
-        existing_booking = ACTIVE_BY_BOOKING.get(booking_id)
-        if existing_booking is not None:
-            await existing_booking.close(reason="reconnected")
+            existing_booking = ACTIVE_BY_BOOKING.get(booking_id)
+            if existing_booking is not None:
+                await existing_booking.close(reason="reconnected", lock_held=True)
 
-        psn_token, psn_account_id = await resolve_console_psn_credentials(console_id)
+            if resolve_console_psn_credentials is not _ORIG_RESOLVE_PSN:
+                psn_token, psn_account_id = await resolve_console_psn_credentials(console_id)
+                creds = ConsoleCredentials(psn_token=psn_token, psn_account_id=psn_account_id, source="supabase")
+            else:
+                creds = await resolve_console_credentials(console_id, http=http)
 
-        apply_webrtc_bitrate(
-            quality_cfg["webrtc_min_bps"],
-            quality_cfg["webrtc_target_bps"],
-            quality_cfg["webrtc_max_bps"],
-            fps=quality_cfg["fps"],
-        )
+            now = time.time()
+            if token_exp <= now or _is_booking_revoked(booking_id, now) or _is_console_revoked(console_id, now):
+                return web.json_response({"error": "Stream token expired or revoked"}, status=401)
 
-        ice_servers = to_rtc_ice_servers(build_ice_servers(token_exp=token_exp, user_id=claims["userId"]))
-        pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=ice_servers))
-        session = ChiakiSession(
-            psn_token=psn_token,
-            psn_account_id=psn_account_id,
-            quality=quality_name,
-            allow_ps_button=is_host_test,
-            auto_open_game=auto_open_game,
-        )
-        await session.start()
+            ice_servers = to_rtc_ice_servers(build_ice_servers(token_exp=token_exp, user_id=claims["userId"]))
+            pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=ice_servers))
+            active: ActiveSession | None = None
 
-        active = ActiveSession(
-            booking_id=booking_id,
-            console_id=console_id,
-            exp=token_exp,
-            pc=pc,
-            session=session,
-        )
-        PEER_CONNECTIONS.add(pc)
-        ACTIVE_BY_BOOKING[booking_id] = active
-        ACTIVE_BY_CONSOLE[console_id] = active
+            async def _on_fatal_session(stage: str) -> None:
+                if active is not None:
+                    await active.close(reason=f"fatal:{stage}")
 
-        async def _expire_at_deadline() -> None:
-            await asyncio.sleep(max(0.0, active.exp - time.time()))
-            await active.close(reason="token expired")
+            session = ChiakiSession(
+                psn_token=creds.psn_token,
+                psn_account_id=creds.psn_account_id,
+                quality=quality_name,
+                allow_ps_button=is_host_test,
+                auto_open_game=auto_open_game,
+                psn_device_name=creds.psn_device_name,
+                psn_device_uid=creds.psn_device_uid,
+                ps5_host=creds.ps5_host,
+                regist_key=creds.regist_key,
+                wakeup_key=creds.wakeup_key,
+                morning=creds.morning,
+                on_fatal=_on_fatal_session,
+            )
 
-        active.expiry_task = asyncio.create_task(_expire_at_deadline())
+            active = ActiveSession(
+                booking_id=booking_id,
+                console_id=console_id,
+                exp=token_exp,
+                pc=pc,
+                session=session,
+            )
+            PEER_CONNECTIONS.add(pc)
+            ACTIVE_BY_BOOKING[booking_id] = active
+            ACTIVE_BY_CONSOLE[console_id] = active
 
-        @pc.on("connectionstatechange")
-        async def on_connectionstatechange() -> None:
-            log.info("Peer connection state: %s", pc.connectionState)
-            if pc.connectionState in ("failed", "closed", "disconnected"):
-                await active.close(reason=f"pc {pc.connectionState}")
+            try:
+                async def _expire_at_deadline() -> None:
+                    await asyncio.sleep(max(0.0, active.exp - time.time()))
+                    session._emit_status({
+                        "type": "STREAM_FAILED",
+                        "stage": "expired",
+                        "message": "انتهى وقت الجلسة.",
+                    })
+                    await active.close(reason="token expired")
 
-        @pc.on("datachannel")
-        def on_datachannel(channel) -> None:
-            active.channels.append(channel)
-            if channel.label == "status":
-                session.attach_status_channel(channel)
-                return
-            if channel.label != "gamepad":
-                return
+                active.expiry_task = asyncio.create_task(_expire_at_deadline())
 
-            @channel.on("message")
-            def on_message(message) -> None:
-                if not isinstance(message, str):
-                    return
+                disconnect_grace_task: asyncio.Task | None = None
+
+                @pc.on("connectionstatechange")
+                async def on_connectionstatechange() -> None:
+                    nonlocal disconnect_grace_task
+                    state = pc.connectionState
+                    log.info("Peer connection state: %s", state)
+                    if state == "connected":
+                        if disconnect_grace_task and not disconnect_grace_task.done():
+                            disconnect_grace_task.cancel()
+                            disconnect_grace_task = None
+                    elif state == "disconnected":
+                        if disconnect_grace_task is None or disconnect_grace_task.done():
+                            async def _grace_close() -> None:
+                                await asyncio.sleep(5.0)
+                                if pc.connectionState == "disconnected":
+                                    await active.close(reason="pc disconnected timeout")
+                            disconnect_grace_task = asyncio.create_task(_grace_close())
+                    elif state in ("failed", "closed"):
+                        if disconnect_grace_task and not disconnect_grace_task.done():
+                            disconnect_grace_task.cancel()
+                        await active.close(reason=f"pc {state}")
+
+                @pc.on("datachannel")
+                def on_datachannel(channel) -> None:
+                    active.channels.append(channel)
+                    if channel.label == "status":
+                        session.attach_status_channel(channel)
+                        return
+                    if channel.label != "gamepad":
+                        return
+
+                    @channel.on("message")
+                    def on_message(message) -> None:
+                        if not isinstance(message, str):
+                            return
+                        try:
+                            state = json.loads(message)
+                        except Exception:
+                            return
+                        if isinstance(state, dict):
+                            session.send_gamepad(state)
+
                 try:
-                    state = json.loads(message)
-                except Exception:
-                    return
-                if isinstance(state, dict):
-                    session.send_gamepad(state)
+                    await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type=sdp_type))
+                except Exception as exc:
+                    raise _json_error(web.HTTPBadRequest, "Invalid SDP offer") from exc
 
-        try:
-            await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type=sdp_type))
-            pc.addTrack(
-                BridgeVideoTrack(
+                session_encoder = (
+                    SessionH264Encoder(
+                        width=quality_cfg["width"],
+                        height=quality_cfg["height"],
+                        fps=quality_cfg["fps"],
+                        min_bps=quality_cfg["webrtc_min_bps"],
+                        target_bps=quality_cfg["webrtc_target_bps"],
+                        max_bps=quality_cfg["webrtc_max_bps"],
+                    )
+                    if _h264_pack_supported()
+                    else None
+                )
+                video_track = BridgeVideoTrack(
                     session,
                     width=quality_cfg["width"],
                     height=quality_cfg["height"],
                     fps=quality_cfg["fps"],
+                    h264_encoder=session_encoder,
                 )
-            )
-            pc.addTrack(BridgeAudioTrack(session))
-            _prefer_h264_codec(pc)
+                pc.addTrack(video_track)
+                pc.addTrack(BridgeAudioTrack(session))
+                _prefer_h264_codec(pc)
 
-            answer = await pc.createAnswer()
-            if session.h264_passthrough and not _sdp_negotiated_h264(answer.sdp):
-                log.warning("Peer did not negotiate H.264; falling back to decode+reencode")
-                session.set_h264_passthrough(False)
-            max_bps = max(
-                quality_cfg["webrtc_max_bps"],
-                session.effective_chiaki_bitrate_kbps * 1000 if session.h264_passthrough else 0,
-            )
-            answer_sdp = _inject_sdp_video_bitrate(
-                answer.sdp,
-                quality_cfg["webrtc_min_bps"],
-                quality_cfg["webrtc_target_bps"],
-                max_bps,
-            )
-            await pc.setLocalDescription(RTCSessionDescription(sdp=answer_sdp, type=answer.type))
-            await wait_ice_gathering(pc)
-        except Exception:
-            await active.close(reason="offer negotiation failed")
-            raise
+                # Negotiate codec capabilities BEFORE starting chiaki-bridge so bitrate & passthrough never race.
+                answer = await pc.createAnswer()
+                negotiated_h264 = _sdp_negotiated_h264(answer.sdp)
+                video_track.set_negotiated_h264(negotiated_h264)
+                if session.h264_passthrough and not negotiated_h264:
+                    log.warning("Peer did not negotiate H.264; using decode+reencode")
+                    session.set_h264_passthrough(False)
 
-    return web.json_response(
-        {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}
-    )
+                max_bps = max(
+                    quality_cfg["webrtc_max_bps"],
+                    session.effective_chiaki_bitrate_kbps * 1000 if session.h264_passthrough else 0,
+                )
+                answer_sdp = _inject_sdp_video_bitrate(
+                    answer.sdp,
+                    quality_cfg["webrtc_min_bps"],
+                    quality_cfg["webrtc_target_bps"],
+                    max_bps,
+                )
+                await pc.setLocalDescription(RTCSessionDescription(sdp=answer_sdp, type=answer.type))
+
+                await session.start()
+                if session._stream_failed:
+                    last_err = session._status_history[-1].get("message") if session._status_history else "تعذر بدء البث"
+                    raise _json_error(web.HTTPBadGateway, str(last_err))
+
+                await wait_ice_gathering(pc)
+                return web.json_response(
+                    {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}
+                )
+            except BaseException:
+                await active.close(reason="offer setup aborted", lock_held=True)
+                raise
+    finally:
+        if should_close:
+            await http.close()
+
+
+_ORIG_RESOLVE_PSN = resolve_console_psn_credentials
 
 
 async def handle_internal_revoke(request: web.Request) -> web.Response:
@@ -1574,52 +2086,61 @@ async def handle_internal_revoke(request: web.Request) -> web.Response:
     if not secret or not hmac.compare_digest(token.encode("utf-8"), secret.encode("utf-8")):
         raise _json_error(web.HTTPUnauthorized, "Invalid internal secret")
 
-    try:
-        payload = await request.json()
-    except Exception:
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
-    if not isinstance(payload, dict):
-        return web.json_response({"error": "Invalid JSON body"}, status=400)
-
+    payload = await _read_json_dict(request)
     booking_id = str(payload.get("bookingId") or payload.get("booking_id") or "").strip()
     console_id = str(payload.get("consoleId") or payload.get("console_id") or "").strip()
     if not booking_id and not console_id:
         return web.json_response({"error": "Missing bookingId or consoleId"}, status=400)
 
-    targets: dict[int, ActiveSession] = {}
-    if booking_id and booking_id in ACTIVE_BY_BOOKING:
-        s = ACTIVE_BY_BOOKING[booking_id]
-        targets[id(s)] = s
-    if console_id and console_id in ACTIVE_BY_CONSOLE:
-        s = ACTIVE_BY_CONSOLE[console_id]
-        targets[id(s)] = s
+    raw_exp = payload.get("exp")
+    explicit_exp = (
+        float(raw_exp)
+        if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool) and math.isfinite(float(raw_exp))
+        else None
+    )
 
+    closed_count = 0
     matched_exp: float | None = None
     revoked_ids: set[str] = set()
     if booking_id:
         revoked_ids.add(booking_id)
 
-    for active in targets.values():
-        revoked_ids.add(active.booking_id)
-        matched_exp = active.exp if matched_exp is None else max(matched_exp, active.exp)
-        await active.close(reason="revoked")
+    lock_key = console_id or booking_id
+    async with CONSOLE_LOCKS[lock_key]:
+        targets: dict[int, ActiveSession] = {}
+        if booking_id and booking_id in ACTIVE_BY_BOOKING:
+            s = ACTIVE_BY_BOOKING[booking_id]
+            targets[id(s)] = s
+        if console_id and console_id in ACTIVE_BY_CONSOLE:
+            s = ACTIVE_BY_CONSOLE[console_id]
+            targets[id(s)] = s
 
-    raw_exp = payload.get("exp")
-    if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool):
-        revoke_exp = float(raw_exp)
-    elif matched_exp is not None:
-        revoke_exp = matched_exp
-    else:
-        revoke_exp = time.time() + 86400
+        for active in targets.values():
+            revoked_ids.add(active.booking_id)
+            matched_exp = active.exp if matched_exp is None else max(matched_exp, active.exp)
+            await active.close(reason="revoked", lock_held=active.console_id == lock_key)
+            closed_count += 1
 
-    _prune_revoked_bookings(time.time())
+    now = time.time()
+    revoke_exp = explicit_exp if explicit_exp is not None else (matched_exp if matched_exp is not None else now + 86400)
+    _prune_revoked_maps(now)
     for bid in revoked_ids:
         REVOKED_BOOKINGS[bid] = max(REVOKED_BOOKINGS.get(bid, 0.0), revoke_exp)
+    if console_id and not booking_id:
+        REVOKED_CONSOLES[console_id] = max(REVOKED_CONSOLES.get(console_id, 0.0), min(revoke_exp, now + 60.0))
 
-    return web.json_response({"ok": True, "closed": len(targets)})
+    return web.json_response({"ok": True, "closed": closed_count})
 
 
-async def on_shutdown(_: web.Application) -> None:
+async def on_startup(app: web.Application) -> None:
+    global _SHARED_HTTP_SESSION
+    if _SHARED_HTTP_SESSION is None or _SHARED_HTTP_SESSION.closed:
+        _SHARED_HTTP_SESSION = ClientSession(timeout=ClientTimeout(total=15))
+    app["http"] = _SHARED_HTTP_SESSION
+
+
+async def on_shutdown(app: web.Application) -> None:
+    global _SHARED_HTTP_SESSION
     sessions = list({id(s): s for s in list(ACTIVE_BY_BOOKING.values()) + list(ACTIVE_BY_CONSOLE.values())}.values())
     if sessions:
         await asyncio.gather(*(s.close(reason="shutdown") for s in sessions), return_exceptions=True)
@@ -1627,6 +2148,18 @@ async def on_shutdown(_: web.Application) -> None:
     PEER_CONNECTIONS.clear()
     if coros:
         await asyncio.gather(*coros, return_exceptions=True)
+    http = app.get("http") if hasattr(app, "get") else None
+    if isinstance(http, ClientSession) and not http.closed:
+        await http.close()
+    if _SHARED_HTTP_SESSION is not None and not _SHARED_HTTP_SESSION.closed:
+        await _SHARED_HTTP_SESSION.close()
+    _SHARED_HTTP_SESSION = None
+
+
+def _make_static_handler(file_path: Path, content_type: str):
+    async def _serve(_: web.Request) -> web.Response:
+        return web.Response(body=file_path.read_bytes(), content_type=content_type)
+    return _serve
 
 
 def create_app() -> web.Application:
@@ -1640,6 +2173,24 @@ def create_app() -> web.Application:
     app.router.add_post("/psn/link", handle_psn_link)
     app.router.add_post("/offer", handle_offer)
     app.router.add_post("/internal/revoke", handle_internal_revoke)
+
+    web_dir = _resolve_web_dir()
+    if web_dir is not None:
+        static_routes = (
+            ("/", "index.html", "text/html"),
+            ("/index.html", "index.html", "text/html"),
+            ("/styles.css", "styles.css", "text/css"),
+            ("/config.js", "config.js", "application/javascript"),
+            ("/gamepad.js", "gamepad.js", "application/javascript"),
+            ("/webrtc.js", "webrtc.js", "application/javascript"),
+        )
+        for route_path, filename, ctype in static_routes:
+            fpath = web_dir / filename
+            if fpath.is_file():
+                app.router.add_get(route_path, _make_static_handler(fpath, ctype))
+
+    if hasattr(app, "on_startup"):
+        app.on_startup.append(on_startup)
     app.on_shutdown.append(on_shutdown)
     return app
 

@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
     rel="stylesheet"
-    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Arabic:wght@400;500;600&display=swap"
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Arabic:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500&display=swap"
   />
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -39,9 +39,9 @@
         <span id="dcBadge" class="pill muted-pill" title="قناة التحكم">التحكم: --</span>
         <span id="padBadge" class="pill muted-pill" data-connected="false">
           <span class="dot" aria-hidden="true"></span>
-          <span id="padLabel">لا يوجد دراع</span>
+          <span id="padLabel">لا توجد يد تحكم</span>
         </span>
-        <span id="statsBadge" class="pill muted-pill" dir="ltr" hidden>RTT -- | JB --</span>
+        <span id="statsBadge" class="pill muted-pill" dir="ltr" hidden>RTT -- · JB --</span>
       </div>
 
       <div class="hud-group hud-actions">
@@ -49,7 +49,7 @@
           <select id="qualitySelect" class="hud-select">
             <option value="balanced" selected>سلس / متوازن (720p60)</option>
             <option value="high">جودة عالية (1080p60)</option>
-            <option value="saver">توفير النت (720p30)</option>
+            <option value="saver">توفير البيانات (720p30)</option>
           </select>
         </label>
 
@@ -74,10 +74,10 @@
             </svg>
             <span class="btn-label">العرض: احتواء</span>
           </button>
-          <div id="displayMenu" class="display-menu" hidden>
-            <button type="button" class="mode-opt active" data-mode="fit">احتواء (<bdi dir="ltr">16:9</bdi>)</button>
-            <button type="button" class="mode-opt" data-mode="cover">قص وملء الشاشة</button>
-            <button type="button" class="mode-opt" data-mode="stretch">تمديد</button>
+          <div id="displayMenu" class="display-menu" role="menu" hidden>
+            <button type="button" role="menuitemradio" aria-checked="true" class="mode-opt active" data-mode="fit">احتواء (<bdi dir="ltr">16:9</bdi>)</button>
+            <button type="button" role="menuitemradio" aria-checked="false" class="mode-opt" data-mode="cover">قص وملء الشاشة</button>
+            <button type="button" role="menuitemradio" aria-checked="false" class="mode-opt" data-mode="stretch">تمديد</button>
             <label id="zoomWrap" class="zoom-wrap" hidden>
               <span>التكبير: <strong id="zoomVal" dir="ltr">1.00x</strong></span>
               <input id="zoomRange" type="range" min="1" max="1.5" step="0.02" value="1" />
@@ -126,7 +126,7 @@
       <span>تشغيل الصوت</span>
     </button>
 
-    <div id="touchPadLayer" class="touch-layer" hidden></div>
+    <div id="touchPadLayer" class="touch-layer" dir="ltr" hidden></div>
 
     <div id="errorToast" class="error-toast" role="alert" hidden></div>
   </main>
