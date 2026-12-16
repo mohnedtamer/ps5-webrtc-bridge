@@ -660,7 +660,7 @@ class ChiakiSession:
         decoder_name = "hevc" if self.chiaki_codec == "h265" else "h264"
 
         self.video_queue: asyncio.Queue[VideoFrame] = asyncio.Queue(maxsize=1)
-        self.audio_queue: asyncio.Queue[AudioFrame] = asyncio.Queue(maxsize=20)
+        self.audio_queue: asyncio.Queue[AudioFrame] = asyncio.Queue(maxsize=8)
         self._tasks: list[asyncio.Task] = []
         self._startup_timeout_task: asyncio.Task | None = None
         self._auto_open_task: asyncio.Task | None = None
@@ -672,6 +672,11 @@ class ChiakiSession:
         self._saw_manual_input = False
 
         self._video_decoder = CodecContext.create(decoder_name, "r")
+        try:
+            self._video_decoder.thread_type = "SLICE"
+            self._video_decoder.flags = "low_delay"
+        except Exception:
+            pass
         self._audio_decoder = CodecContext.create("opus", "r")
         self._audio_decoder.sample_rate = 48000
         self._audio_decoder.layout = "stereo"

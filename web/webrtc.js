@@ -27,6 +27,9 @@
   const zoomWrap = document.getElementById("zoomWrap");
   const zoomRange = document.getElementById("zoomRange");
   const zoomVal = document.getElementById("zoomVal");
+  const hudToggleBtn = document.getElementById("hudToggleBtn");
+  const hudRevealBtn = document.getElementById("hudRevealBtn");
+  const touchPadLayer = document.getElementById("touchPadLayer");
   const errorToast = document.getElementById("errorToast");
 
   let pc = null;
@@ -185,14 +188,23 @@
     if (!video.muted) autoplayAudioBtn.hidden = true;
   }
 
+  function hideHud() {
+    clearTimeout(hudTimer);
+    displayMenu.hidden = true;
+    displayMenuBtn.setAttribute("aria-expanded", "false");
+    stage.classList.add("hud-hidden");
+    if (hudRevealBtn) hudRevealBtn.hidden = false;
+  }
+
   function revealHud() {
     stage.classList.remove("hud-hidden");
+    if (hudRevealBtn) hudRevealBtn.hidden = true;
     clearTimeout(hudTimer);
     const shouldAutoHide =
       (stage.classList.contains("has-stream") || isFullscreen()) && displayMenu.hidden;
     if (!shouldAutoHide) return;
     hudTimer = setTimeout(() => {
-      stage.classList.add("hud-hidden");
+      hideHud();
     }, 3000);
   }
 
@@ -242,6 +254,7 @@
     clearTimeout(hudTimer);
     streamReady = false;
     stage.classList.remove("hud-hidden", "has-stream");
+    if (hudRevealBtn) hudRevealBtn.hidden = true;
     autoplayAudioBtn.hidden = true;
     if (window.PX_GAMEPAD) window.PX_GAMEPAD.setDataChannel(null);
     if (pc) {
@@ -312,6 +325,14 @@
       if (window.PX_GAMEPAD) window.PX_GAMEPAD.setDataChannel(dc);
 
       pc.ontrack = async (event) => {
+        if (event.receiver) {
+          if ("playoutDelayHint" in event.receiver) {
+            event.receiver.playoutDelayHint = 0;
+          }
+          if ("jitterBufferTarget" in event.receiver) {
+            event.receiver.jitterBufferTarget = 0;
+          }
+        }
         if (!video.srcObject) {
           video.srcObject = event.streams[0] || new MediaStream([event.track]);
         } else if (!event.streams[0]) {
@@ -446,9 +467,24 @@
   modeOpts.forEach((btn) => {
     btn.addEventListener("click", () => {
       applyDisplayMode(btn.dataset.mode);
+      displayMenu.hidden = true;
+      displayMenuBtn.setAttribute("aria-expanded", "false");
       revealHud();
     });
   });
+
+  if (hudToggleBtn) {
+    hudToggleBtn.addEventListener("click", () => {
+      hideHud();
+    });
+  }
+
+  if (hudRevealBtn) {
+    hudRevealBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      revealHud();
+    });
+  }
 
   zoomRange.addEventListener("input", () => {
     zoomVal.textContent = `${Number(zoomRange.value).toFixed(2)}x`;
@@ -502,9 +538,14 @@
       displayMenu.hidden = true;
       displayMenuBtn.setAttribute("aria-expanded", "false");
     }
+    if (touchPadLayer && touchPadLayer.contains(e.target)) return;
     revealHud();
   });
-  stage.addEventListener("pointermove", revealHud);
+  stage.addEventListener("pointermove", (e) => {
+    if (e.pointerType !== "mouse") return;
+    if (stage.classList.contains("hud-hidden")) return;
+    revealHud();
+  });
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && stage.classList.contains("fullscreen-fallback")) {
       exitFullscreen();

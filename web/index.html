@@ -100,11 +100,21 @@
           <span class="btn-label">ملء الشاشة</span>
         </button>
 
+        <button id="hudToggleBtn" class="hud-btn" type="button" aria-label="إخفاء شريط التحكم" title="إخفاء شريط التحكم">
+          <span class="btn-label">إخفاء</span>
+        </button>
+
         <button id="sessionBtn" class="hud-btn danger" type="button">
           <span class="btn-label">بدء الجلسة</span>
         </button>
       </div>
     </header>
+
+    <button id="hudRevealBtn" class="hud-reveal-btn" type="button" aria-label="إظهار شريط التحكم" title="إظهار شريط التحكم" hidden>
+      <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M4 7h16M4 12h16M4 17h16" />
+      </svg>
+    </button>
 
     <button id="autoplayAudioBtn" class="audio-prompt" type="button" hidden>
       <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
