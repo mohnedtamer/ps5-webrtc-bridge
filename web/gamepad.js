@@ -10,7 +10,8 @@
   const touchToggleBtn = document.getElementById("touchToggleBtn");
 
   let dataChannel = null;
-  let rafId = null;
+  let pollTimer = null;
+  let padSyncTick = 0;
   let lastPayload = "";
   let touchEnabled = false;
   let touchOverride = null;
@@ -99,14 +100,28 @@
   }
 
   function tick() {
+    if (!dataChannel || dataChannel.readyState !== "open") {
+      stopLoop();
+      return;
+    }
     const pad = getActiveGamepad();
-    updatePadBadge(pad);
+    padSyncTick = (padSyncTick + 1) & 7;
+    if (padSyncTick === 0) updatePadBadge(pad);
     if (pad || touchEnabled) sendNow();
-    rafId = dataChannel && dataChannel.readyState === "open" ? requestAnimationFrame(tick) : null;
+  }
+
+  function stopLoop() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
   }
 
   function ensureLoop() {
-    if (!rafId) rafId = requestAnimationFrame(tick);
+    if (pollTimer === null && dataChannel && dataChannel.readyState === "open") {
+      updatePadBadge(getActiveGamepad());
+      pollTimer = setInterval(tick, 8);
+    }
   }
 
   function buildTouchController() {
@@ -250,12 +265,17 @@
       dataChannel = dc;
       lastPayload = "";
       if (!dc) {
+        stopLoop();
         dcBadge.textContent = "التحكم: --";
         return;
       }
       const sync = () => {
         dcBadge.textContent = DC_LABELS[dc.readyState] || "التحكم: --";
-        if (dc.readyState === "open") ensureLoop();
+        if (dc.readyState === "open") {
+          ensureLoop();
+        } else {
+          stopLoop();
+        }
       };
       dc.addEventListener("open", sync);
       dc.addEventListener("close", sync);

@@ -100,13 +100,59 @@ QUALITY_PRESETS: dict[str, dict] = {
 }
 
 
-def apply_webrtc_bitrate(min_bps: int, target_bps: int, max_bps: int) -> None:
-    """Update aiortc H.264 encoder bitrate bounds for the active quality preset."""
+def _configure_low_latency_h264_encoder() -> None:
+    """Tune aiortc's H.264 software encoder (libx264) for zero-latency streaming."""
+    if _aiortc_h264 is None or not hasattr(_aiortc_h264, "create_encoder_context"):
+        return
+    orig_create = _aiortc_h264.create_encoder_context
+    if getattr(orig_create, "_px_low_latency_patched", False):
+        return
+
+    def _low_latency_create_encoder_context(codec_name: str, width: int, height: int, bitrate: int):
+        if codec_name != "libx264":
+            return orig_create(codec_name, width, height, bitrate)
+        try:
+            fps = max(1, int(getattr(_aiortc_h264, "MAX_FRAME_RATE", 60)))
+            codec = CodecContext.create(codec_name, "w")
+            codec.width = width
+            codec.height = height
+            codec.bit_rate = bitrate
+            codec.pix_fmt = "yuv420p"
+            codec.framerate = fractions.Fraction(fps, 1)
+            codec.time_base = fractions.Fraction(1, fps)
+            codec.max_b_frames = 0
+            codec.gop_size = fps * 2
+            codec.thread_type = "SLICE"
+            codec.options = {
+                "profile": "baseline",
+                "level": "42" if (width >= 1920 or fps > 30) else "31",
+                "preset": os.getenv("WEBRTC_X264_PRESET", "ultrafast"),
+                "tune": "zerolatency",
+                "x264-params": "rc-lookahead=0:sync-lookahead=0:bframes=0:sliced-threads=1",
+            }
+            codec.open()
+            return codec, False
+        except Exception as exc:
+            log.warning("low-latency h264 encoder config failed, falling back: %s", exc)
+            return orig_create(codec_name, width, height, bitrate)
+
+    _low_latency_create_encoder_context._px_low_latency_patched = True  # type: ignore[attr-defined]
+    _aiortc_h264.create_encoder_context = _low_latency_create_encoder_context
+
+
+_configure_low_latency_h264_encoder()
+
+
+def apply_webrtc_bitrate(min_bps: int, target_bps: int, max_bps: int, fps: int = 60) -> None:
+    """Update aiortc H.264 encoder bitrate and framerate bounds for the active quality preset."""
     if _aiortc_h264 is None:
         return
+    _configure_low_latency_h264_encoder()
     _aiortc_h264.MIN_BITRATE = int(min_bps)
     _aiortc_h264.DEFAULT_BITRATE = int(target_bps)
     _aiortc_h264.MAX_BITRATE = int(max_bps)
+    if hasattr(_aiortc_h264, "MAX_FRAME_RATE"):
+        _aiortc_h264.MAX_FRAME_RATE = max(1, int(fps))
 
 PEER_CONNECTIONS: set[RTCPeerConnection] = set()
 ACTIVE_BY_BOOKING: dict[str, "ActiveSession"] = {}
@@ -660,7 +706,7 @@ class ChiakiSession:
         decoder_name = "hevc" if self.chiaki_codec == "h265" else "h264"
 
         self.video_queue: asyncio.Queue[VideoFrame] = asyncio.Queue(maxsize=1)
-        self.audio_queue: asyncio.Queue[AudioFrame] = asyncio.Queue(maxsize=8)
+        self.audio_queue: asyncio.Queue[AudioFrame] = asyncio.Queue(maxsize=20)
         self._tasks: list[asyncio.Task] = []
         self._startup_timeout_task: asyncio.Task | None = None
         self._auto_open_task: asyncio.Task | None = None
@@ -1246,6 +1292,7 @@ async def handle_offer(request: web.Request) -> web.Response:
             quality_cfg["webrtc_min_bps"],
             quality_cfg["webrtc_target_bps"],
             quality_cfg["webrtc_max_bps"],
+            fps=quality_cfg["fps"],
         )
 
         ice_servers = to_rtc_ice_servers(build_ice_servers(token_exp=token_exp, user_id=claims["userId"]))

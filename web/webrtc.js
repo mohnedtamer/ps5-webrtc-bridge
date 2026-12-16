@@ -30,10 +30,17 @@
   const hudToggleBtn = document.getElementById("hudToggleBtn");
   const hudRevealBtn = document.getElementById("hudRevealBtn");
   const touchPadLayer = document.getElementById("touchPadLayer");
+  const statsBadge = document.getElementById("statsBadge");
   const errorToast = document.getElementById("errorToast");
+
+  const diagParams = new URLSearchParams(window.location.search);
+  const showDiagStats = diagParams.get("host_test") === "1" || diagParams.get("diag") === "1";
 
   let pc = null;
   let hudTimer = null;
+  let statsTimer = null;
+  let lastJitterDelay = 0;
+  let lastJitterEmitted = 0;
   let bookingTimer = null;
   let endTimer = null;
   let videoNativeFs = false;
@@ -250,8 +257,60 @@
     });
   }
 
+  function stopStatsLoop() {
+    if (statsTimer !== null) {
+      clearInterval(statsTimer);
+      statsTimer = null;
+    }
+    lastJitterDelay = 0;
+    lastJitterEmitted = 0;
+    if (statsBadge) statsBadge.hidden = true;
+  }
+
+  function startStatsLoop() {
+    if (!showDiagStats || !statsBadge || !pc) return;
+    stopStatsLoop();
+    statsBadge.hidden = false;
+    statsTimer = setInterval(async () => {
+      if (!pc || pc.connectionState !== "connected") return;
+      try {
+        const stats = await pc.getStats();
+        let rttMs = null;
+        let jbMs = null;
+        let decoded = null;
+        let dropped = null;
+        stats.forEach((report) => {
+          if (report.type === "candidate-pair" && (report.nominated || report.state === "succeeded")) {
+            if (typeof report.currentRoundTripTime === "number") {
+              rttMs = Math.round(report.currentRoundTripTime * 1000);
+            }
+          } else if (report.type === "inbound-rtp" && report.kind === "video") {
+            const delay = typeof report.jitterBufferDelay === "number" ? report.jitterBufferDelay : 0;
+            const emitted = typeof report.jitterBufferEmittedCount === "number" ? report.jitterBufferEmittedCount : 0;
+            const dDelay = delay - lastJitterDelay;
+            const dEmitted = emitted - lastJitterEmitted;
+            if (dEmitted > 0 && dDelay >= 0) {
+              jbMs = Math.round((dDelay / dEmitted) * 1000);
+            } else if (emitted > 0) {
+              jbMs = Math.round((delay / emitted) * 1000);
+            }
+            lastJitterDelay = delay;
+            lastJitterEmitted = emitted;
+            if (typeof report.framesDecoded === "number") decoded = report.framesDecoded;
+            if (typeof report.framesDropped === "number") dropped = report.framesDropped;
+          }
+        });
+        const rttStr = rttMs !== null ? `${rttMs}ms` : "--";
+        const jbStr = jbMs !== null ? `${jbMs}ms` : "--";
+        const framesStr = decoded !== null ? ` · ${decoded}/${dropped ?? 0}` : "";
+        statsBadge.textContent = `RTT ${rttStr} · JB ${jbStr}${framesStr}`;
+      } catch (_) {}
+    }, 1500);
+  }
+
   function disconnect(manual = false) {
     clearTimeout(hudTimer);
+    stopStatsLoop();
     streamReady = false;
     stage.classList.remove("hud-hidden", "has-stream");
     if (hudRevealBtn) hudRevealBtn.hidden = true;
@@ -311,6 +370,7 @@
           stage.classList.add("has-stream");
           setState("connected", "متصل");
           setIdleStatus("", false, null);
+          startStatsLoop();
           revealHud();
         } else if (msg.type === "STREAM_FAILED") {
           const reason = msg.message || "تعذر الاتصال بجهاز PlayStation";

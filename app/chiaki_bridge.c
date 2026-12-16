@@ -267,6 +267,9 @@ static void configure_video_profile(ChiakiConnectVideoProfile *profile)
 
 int main(void)
 {
+    setvbuf(stdin, NULL, _IONBF, 0);
+    setvbuf(stdout, NULL, _IONBF, 0);
+
     const char *psn_token = getenv("PSN_OAUTH_TOKEN");
     const char *psn_account_id = getenv("PSN_ACCOUNT_ID");
     const char *psn_device_name = getenv("PSN_DEVICE_NAME");
