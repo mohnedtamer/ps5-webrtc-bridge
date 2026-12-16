@@ -147,8 +147,122 @@ html.is-fullscreen-fallback body > :not(#stage) {
 }
 
 .session-status[hidden],
+.loading-bar-wrap[hidden],
+.touch-layer[hidden],
 .btn-primary[hidden] {
   display: none;
+}
+
+.loading-bar-wrap {
+  width: min(300px, 78vw);
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--hairline);
+  overflow: hidden;
+}
+
+.loading-bar-fill {
+  width: 15%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #e58baf, #f3b1cb, #e58baf);
+  background-size: 200% 100%;
+  transition: width 320ms var(--ease);
+  animation: pxBarShimmer 1.4s linear infinite;
+}
+
+@keyframes pxBarShimmer {
+  0% { background-position: 0% 0%; }
+  100% { background-position: 200% 0%; }
+}
+
+.hud-select {
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+
+.touch-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  pointer-events: none;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.touch-cluster {
+  position: absolute;
+  bottom: max(18px, env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  pointer-events: none;
+  touch-action: none;
+}
+
+.touch-cluster.left { left: max(14px, env(safe-area-inset-left)); align-items: flex-start; }
+.touch-cluster.right { right: max(14px, env(safe-area-inset-right)); align-items: flex-end; }
+.touch-cluster.center {
+  left: 50%;
+  transform: translateX(-50%);
+  flex-direction: row;
+  align-items: center;
+}
+
+.touch-btn {
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  min-width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(12, 12, 15, 0.52);
+  color: #f4f4f6;
+  font-size: 13px;
+  font-weight: 600;
+  backdrop-filter: blur(6px);
+}
+
+.touch-btn.pressed {
+  border-color: var(--accent);
+  background: rgba(229, 139, 175, 0.35);
+  color: #fff;
+}
+
+.touch-stick {
+  pointer-events: auto;
+  touch-action: none;
+  position: relative;
+  width: 104px;
+  height: 104px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(12, 12, 15, 0.42);
+}
+
+.touch-stick-knob {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 42px;
+  height: 42px;
+  margin: -21px 0 0 -21px;
+  border-radius: 999px;
+  border: 1px solid rgba(229, 139, 175, 0.75);
+  background: rgba(229, 139, 175, 0.32);
+  pointer-events: none;
 }
 
 /* شريط التحكم العائم */

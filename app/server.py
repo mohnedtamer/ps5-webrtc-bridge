@@ -1,10 +1,15 @@
 import asyncio
 import base64
+from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fractions
+import hashlib
+import hmac
 import json
 import logging
 import os
+import re
 import shutil
 import struct
 import time
@@ -18,39 +23,96 @@ from aiortc import (
     RTCPeerConnection,
     RTCSessionDescription,
 )
+try:
+    from aiortc import RTCRtpSender
+    import aiortc.codecs.h264 as _aiortc_h264
+except Exception:
+    RTCRtpSender = None  # type: ignore[assignment]
+    _aiortc_h264 = None
 from av import AudioFrame, AudioResampler, CodecContext, Packet, VideoFrame
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("px-bridge")
 
-DEFAULT_CORS_ORIGINS = {
-    "https://ps5-webrtc-bridge.pages.dev",
-    "https://pxraid.com",
-    "https://www.pxraid.com",
-    "http://localhost:8080",
-    "http://127.0.0.1:8080",
-}
+if _aiortc_h264 is not None:
+    _aiortc_h264.MIN_BITRATE = 4_000_000
+    _aiortc_h264.DEFAULT_BITRATE = 5_000_000
+    _aiortc_h264.MAX_BITRATE = 6_000_000
+
+DEFAULT_CORS_ORIGINS = {"https://pxraid.com"}
+
+CHIAKI_BUTTON_CROSS = 1 << 0
+CHIAKI_BUTTON_SHARE = 1 << 13
+CHIAKI_BUTTON_TOUCHPAD = 1 << 14
+CHIAKI_BUTTON_PS = 1 << 15
 
 # Standard W3C Gamepad button index -> ChiakiControllerButton bitmask (controller.h)
 GAMEPAD_BUTTON_MAP: tuple[tuple[int, int], ...] = (
-    (0, 1 << 0),   # Cross
-    (1, 1 << 1),   # Circle (Moon)
-    (2, 1 << 2),   # Square (Box)
-    (3, 1 << 3),   # Triangle (Pyramid)
-    (4, 1 << 8),   # L1
-    (5, 1 << 9),   # R1
-    (8, 1 << 13),  # Share
-    (9, 1 << 12),  # Options
-    (10, 1 << 10), # L3
-    (11, 1 << 11), # R3
-    (12, 1 << 6),  # D-Pad Up
-    (13, 1 << 7),  # D-Pad Down
-    (14, 1 << 4),  # D-Pad Left
-    (15, 1 << 5),  # D-Pad Right
-    (16, 1 << 15), # PS
+    (0, CHIAKI_BUTTON_CROSS),     # Cross
+    (1, 1 << 1),                  # Circle (Moon)
+    (2, 1 << 2),                  # Square (Box)
+    (3, 1 << 3),                  # Triangle (Pyramid)
+    (4, 1 << 8),                  # L1
+    (5, 1 << 9),                  # R1
+    (8, CHIAKI_BUTTON_SHARE),     # Share (Create)
+    (9, 1 << 12),                 # Options
+    (10, 1 << 10),                # L3
+    (11, 1 << 11),                # R3
+    (12, 1 << 6),                 # D-Pad Up
+    (13, 1 << 7),                 # D-Pad Down
+    (14, 1 << 4),                 # D-Pad Left
+    (15, 1 << 5),                 # D-Pad Right
+    (16, CHIAKI_BUTTON_PS),       # PS (Home)
+    (17, CHIAKI_BUTTON_TOUCHPAD), # Touchpad Click
 )
 
+QUALITY_PRESETS: dict[str, dict] = {
+    "balanced": {
+        "resolution": "720p",
+        "width": 1280,
+        "height": 720,
+        "fps": 60,
+        "chiaki_bitrate_kbps": 10000,
+        "webrtc_min_bps": 4_000_000,
+        "webrtc_target_bps": 5_000_000,
+        "webrtc_max_bps": 6_000_000,
+    },
+    "high": {
+        "resolution": "1080p",
+        "width": 1920,
+        "height": 1080,
+        "fps": 60,
+        "chiaki_bitrate_kbps": 15000,
+        "webrtc_min_bps": 6_000_000,
+        "webrtc_target_bps": 7_000_000,
+        "webrtc_max_bps": 8_000_000,
+    },
+    "saver": {
+        "resolution": "720p",
+        "width": 1280,
+        "height": 720,
+        "fps": 30,
+        "chiaki_bitrate_kbps": 6000,
+        "webrtc_min_bps": 2_500_000,
+        "webrtc_target_bps": 3_200_000,
+        "webrtc_max_bps": 4_000_000,
+    },
+}
+
+
+def apply_webrtc_bitrate(min_bps: int, target_bps: int, max_bps: int) -> None:
+    """Update aiortc H.264 encoder bitrate bounds for the active quality preset."""
+    if _aiortc_h264 is None:
+        return
+    _aiortc_h264.MIN_BITRATE = int(min_bps)
+    _aiortc_h264.DEFAULT_BITRATE = int(target_bps)
+    _aiortc_h264.MAX_BITRATE = int(max_bps)
+
 PEER_CONNECTIONS: set[RTCPeerConnection] = set()
+ACTIVE_BY_BOOKING: dict[str, "ActiveSession"] = {}
+ACTIVE_BY_CONSOLE: dict[str, "ActiveSession"] = {}
+CONSOLE_LOCKS: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+REVOKED_BOOKINGS: dict[str, float] = {}
 
 PSN_CLIENT_ID = "ba495a24-818c-472b-b12d-ff231c1b5745"
 PSN_CLIENT_SECRET = "mvaiZkRsAsI1IBkY"
@@ -207,6 +269,75 @@ def _extract_bearer_jwt(request: web.Request) -> str:
     return user_jwt
 
 
+def _get_stream_bridge_secret() -> str:
+    return os.getenv("STREAM_BRIDGE_SECRET", "").strip()
+
+
+def _b64url_decode(segment: str) -> bytes:
+    padded = segment + "=" * (-len(segment) % 4)
+    return base64.urlsafe_b64decode(padded.encode("ascii"))
+
+
+def _prune_revoked_bookings(now: float) -> None:
+    expired = [bid for bid, exp in REVOKED_BOOKINGS.items() if exp <= now]
+    for bid in expired:
+        REVOKED_BOOKINGS.pop(bid, None)
+
+
+def _is_booking_revoked(booking_id: str, now: float | None = None) -> bool:
+    current = time.time() if now is None else now
+    _prune_revoked_bookings(current)
+    exp = REVOKED_BOOKINGS.get(booking_id)
+    return exp is not None and exp > current
+
+
+def verify_stream_token(token: str, secret: str, now: float | None = None) -> dict:
+    """Verify an HS256 booking-scoped stream JWT and return its claims."""
+    if not secret:
+        raise _json_error(web.HTTPUnauthorized, "Stream secret not configured")
+
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise _json_error(web.HTTPUnauthorized, "Invalid stream token format")
+    hdr_b64, payload_b64, sig_b64 = parts
+
+    try:
+        signing_input = f"{hdr_b64}.{payload_b64}".encode("ascii")
+        expected_sig = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+        actual_sig = _b64url_decode(sig_b64)
+        if not hmac.compare_digest(actual_sig, expected_sig):
+            raise _json_error(web.HTTPUnauthorized, "Invalid stream token signature")
+        header = json.loads(_b64url_decode(hdr_b64).decode("utf-8"))
+        claims = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+    except web.HTTPException:
+        raise
+    except Exception:
+        raise _json_error(web.HTTPUnauthorized, "Malformed stream token")
+
+    if not isinstance(header, dict) or header.get("alg") != "HS256":
+        raise _json_error(web.HTTPUnauthorized, "Unsupported stream token algorithm")
+    if not isinstance(claims, dict):
+        raise _json_error(web.HTTPUnauthorized, "Invalid stream token claims")
+
+    for field_name in ("bookingId", "consoleId", "userId", "jti"):
+        val = claims.get(field_name)
+        if not isinstance(val, str) or not val.strip():
+            raise _json_error(web.HTTPUnauthorized, f"Missing stream token claim: {field_name}")
+
+    exp = claims.get("exp")
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+        raise _json_error(web.HTTPUnauthorized, "Invalid stream token exp")
+
+    current = time.time() if now is None else now
+    if float(exp) <= current:
+        raise _json_error(web.HTTPUnauthorized, "Stream token expired")
+
+    if _is_booking_revoked(claims["bookingId"], current):
+        raise _json_error(web.HTTPUnauthorized, "Stream token revoked")
+
+    return claims
+
+
 async def _verify_supabase_user(http: ClientSession, sb_url: str, sb_key: str, user_jwt: str) -> str:
     user_headers = {"apikey": sb_key, "Authorization": f"Bearer {user_jwt}"}
     async with http.get(f"{sb_url}/auth/v1/user", headers=user_headers) as resp:
@@ -217,46 +348,6 @@ async def _verify_supabase_user(http: ClientSession, sb_url: str, sb_key: str, u
     if not user_id:
         raise _json_error(web.HTTPUnauthorized, "Supabase user id missing")
     return user_id
-
-
-async def _authorize_console_stream(
-    http: ClientSession, sb_url: str, sb_key: str, user_id: str, console_id: str
-) -> None:
-    safe_cid = quote(console_id, safe="")
-    safe_uid = quote(user_id, safe="")
-
-    # Allow console owner (host_user_id) to test their own console
-    console_q = f"{sb_url}/rest/v1/consoles?id=eq.{safe_cid}&select=id,host_user_id&limit=1"
-    async with http.get(console_q, headers=_supabase_headers(sb_key)) as resp:
-        if resp.status == 400:
-            raise _json_error(web.HTTPBadRequest, "Invalid console_id")
-        if resp.status != 200:
-            raise _json_error(web.HTTPBadGateway, "Failed to query consoles")
-        console_rows = await resp.json()
-
-    if console_rows and str(console_rows[0].get("host_user_id") or "") == user_id:
-        return
-
-    # Otherwise require an active booking for this user on this console right now
-    now_iso = quote(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), safe="")
-    booking_q = (
-        f"{sb_url}/rest/v1/bookings"
-        f"?user_id=eq.{safe_uid}"
-        f"&console_id=eq.{safe_cid}"
-        f"&status=eq.active"
-        f"&start_at=lte.{now_iso}"
-        f"&expires_at=gt.{now_iso}"
-        f"&select=id&limit=1"
-    )
-    async with http.get(booking_q, headers=_supabase_headers(sb_key)) as resp:
-        if resp.status == 400:
-            raise _json_error(web.HTTPBadRequest, "Invalid console_id")
-        if resp.status != 200:
-            raise _json_error(web.HTTPBadGateway, "Failed to query bookings")
-        booking_rows = await resp.json()
-
-    if not booking_rows:
-        raise _json_error(web.HTTPForbidden, "Forbidden: active booking or console ownership required")
 
 
 async def resolve_console_psn_credentials(console_id: str) -> tuple[str, str]:
@@ -345,15 +436,27 @@ async def ensure_psn_access_token() -> str:
 
 
 def get_allowed_origins() -> set[str]:
-    raw = os.getenv("CORS_ORIGINS", "")
+    raw = os.getenv("ALLOWED_ORIGINS", "")
     extra = {o.strip().rstrip("/") for o in raw.split(",") if o.strip()}
     return DEFAULT_CORS_ORIGINS | extra
 
 
-def build_ice_servers() -> list[dict]:
+def build_ice_servers(token_exp: float | None = None, user_id: str = "") -> list[dict]:
     servers: list[dict] = [{"urls": ["stun:stun.l.google.com:19302"]}]
-    username = os.getenv("TURN_USERNAME", "").strip()
-    credential = os.getenv("TURN_CREDENTIAL", "").strip()
+    turn_secret = os.getenv("TURN_SECRET", "").strip()
+
+    if turn_secret:
+        now = int(time.time())
+        remaining = max(1, int(token_exp - now)) if token_exp is not None else 3600
+        ttl = min(3600, remaining)
+        expiry = now + ttl
+        username = f"{expiry}:{user_id}" if user_id else str(expiry)
+        credential = base64.b64encode(
+            hmac.new(turn_secret.encode("utf-8"), username.encode("utf-8"), hashlib.sha1).digest()
+        ).decode("ascii")
+    else:
+        username = os.getenv("TURN_USERNAME", "").strip()
+        credential = os.getenv("TURN_CREDENTIAL", "").strip()
 
     for key in ("TURN_URL", "TURNS_URL"):
         url = os.getenv(key, "").strip()
@@ -402,10 +505,137 @@ def _clamp_u8(val: float) -> int:
     return max(0, min(255, scaled))
 
 
-class ChiakiSession:
-    """Manages chiaki-bridge (libchiaki) subprocess, A/V decoding, and gamepad input."""
+def resolve_quality_preset(raw: str | None) -> tuple[str, dict]:
+    key = str(raw or "balanced").strip().lower()
+    if key not in QUALITY_PRESETS:
+        key = "balanced"
+    return key, QUALITY_PRESETS[key]
 
-    def __init__(self, psn_token: str = "", psn_account_id: str = "") -> None:
+
+def _prefer_h264_codec(pc: RTCPeerConnection) -> None:
+    if RTCRtpSender is None:
+        return
+    try:
+        caps = RTCRtpSender.getCapabilities("video")
+        codecs = getattr(caps, "codecs", None) or []
+        h264 = [c for c in codecs if getattr(c, "mimeType", "").lower() == "video/h264"]
+        if not h264:
+            return
+        others = [c for c in codecs if getattr(c, "mimeType", "").lower() != "video/h264"]
+        for transceiver in pc.getTransceivers():
+            if getattr(transceiver, "kind", None) == "video" and hasattr(transceiver, "setCodecPreferences"):
+                transceiver.setCodecPreferences(h264 + others)
+    except Exception:
+        pass
+
+
+def _inject_sdp_video_bitrate(sdp: str, min_bps: int, target_bps: int, max_bps: int) -> str:
+    min_kbps = max(100, min_bps // 1000)
+    start_kbps = max(min_kbps, target_bps // 1000)
+    max_kbps = max(start_kbps, max_bps // 1000)
+    lines = sdp.splitlines()
+    out: list[str] = []
+    in_video = False
+    has_b_as = False
+    h264_pts: set[str] = set()
+
+    for line in lines:
+        if line.startswith("m=video "):
+            in_video = True
+            has_b_as = False
+            out.append(line)
+            continue
+        if line.startswith("m=") and not line.startswith("m=video "):
+            if in_video and not has_b_as:
+                out.append(f"b=AS:{max_kbps}")
+            in_video = False
+        if in_video:
+            if line.startswith("b=AS:"):
+                has_b_as = True
+                out.append(f"b=AS:{max_kbps}")
+                continue
+            m = re.match(r"^a=rtpmap:(\d+)\s+H264/", line, re.IGNORECASE)
+            if m:
+                h264_pts.add(m.group(1))
+            if line.startswith("a=fmtp:"):
+                pt = line[7:].split(" ", 1)[0]
+                if pt in h264_pts and "x-google-max-bitrate" not in line:
+                    line = (
+                        f"{line};x-google-min-bitrate={min_kbps}"
+                        f";x-google-start-bitrate={start_kbps}"
+                        f";x-google-max-bitrate={max_kbps}"
+                    )
+        out.append(line)
+
+    if in_video and not has_b_as:
+        out.append(f"b=AS:{max_kbps}")
+    suffix = "\r\n" if "\r\n" in sdp else "\n"
+    return suffix.join(out) + (suffix if sdp.endswith(("\n", "\r\n")) else "")
+
+
+def translate_chiaki_stderr(line: str) -> dict | None:
+    """Map chiaki-bridge stderr lines to structured Arabic status or failure events."""
+    low = line.lower()
+    if "psn selected console" in low:
+        return {
+            "type": "STATUS",
+            "stage": "console_found",
+            "message": "تم العثور على جهاز PlayStation...",
+            "progress": 35,
+        }
+    if (
+        "websocket_thread_func" in low
+        or "session request" in low
+        or "holepunch session creation" in low
+    ):
+        return {
+            "type": "STATUS",
+            "stage": "waking",
+            "message": "جاري إيقاظ الجهاز والتواصل مع سيرفرات سوني...",
+            "progress": 55,
+        }
+    if "ctrl connected" in low or "punching hole" in low:
+        return {
+            "type": "STATUS",
+            "stage": "opening_stream",
+            "message": "جاري فتح مسار البث المباشر...",
+            "progress": 80,
+        }
+    if (
+        "failed to punch hole" in low
+        or "quit event" in low
+        or "holepunch setup failed" in low
+        or "list_devices failed" in low
+        or "session_start failed" in low
+        or "session_init failed" in low
+    ):
+        reason = "تعذر الاتصال بجهاز PlayStation. تأكد من أن الجهاز في وضع Rest Mode ومتصل بالإنترنت."
+        if "rp_in_use" in low or "in use" in low:
+            reason = "جهاز PlayStation قيد الاستخدام حاليًا من جلسة Remote Play أخرى."
+        elif "list_devices failed" in low:
+            reason = "تعذر العثور على جهاز PlayStation مرتبط بالحساب أو انتهت صلاحية الربط."
+        elif "failed to punch hole" in low or "holepunch setup failed" in low:
+            reason = "تعذر فتح مسار الاتصال المباشر مع الجهاز. تأكد من اتصال الجهاز بالإنترنت ثم أعد المحاولة."
+        return {
+            "type": "STREAM_FAILED",
+            "stage": "failed",
+            "message": reason,
+            "detail": line.strip()[:300],
+        }
+    return None
+
+
+class ChiakiSession:
+    """Manages chiaki-bridge (libchiaki) subprocess, A/V decoding, status events, and gamepad input."""
+
+    def __init__(
+        self,
+        psn_token: str = "",
+        psn_account_id: str = "",
+        quality: str = "balanced",
+        allow_ps_button: bool = False,
+        auto_open_game: bool = True,
+    ) -> None:
         self.proc: asyncio.subprocess.Process | None = None
         self.psn_token = psn_token.strip() or os.getenv("PSN_OAUTH_TOKEN", "").strip()
         self.psn_refresh_token = "" if psn_token else os.getenv("PSN_REFRESH_TOKEN", "").strip()
@@ -414,14 +644,95 @@ class ChiakiSession:
         self.ps5_host = os.getenv("PS5_HOST", "").strip()
         self.regist_key = os.getenv("PS5_REGIST_KEY", "").strip()
         self.wakeup_key = os.getenv("PS5_WAKEUP_KEY", "").strip()
-        self.video_queue: asyncio.Queue[VideoFrame] = asyncio.Queue(maxsize=4)
-        self.audio_queue: asyncio.Queue[AudioFrame] = asyncio.Queue(maxsize=16)
+
+        self.quality_name, self.quality_cfg = resolve_quality_preset(quality)
+        self.allow_ps_button = bool(allow_ps_button)
+        self.auto_open_game = bool(auto_open_game) and not self.allow_ps_button
+
+        raw_codec = os.getenv("CHIAKI_CODEC", "h264").strip().lower()
+        self.chiaki_codec = "h265" if raw_codec in ("h265", "hevc") else "h264"
+        decoder_name = "hevc" if self.chiaki_codec == "h265" else "h264"
+
+        self.video_queue: asyncio.Queue[VideoFrame] = asyncio.Queue(maxsize=1)
+        self.audio_queue: asyncio.Queue[AudioFrame] = asyncio.Queue(maxsize=20)
         self._tasks: list[asyncio.Task] = []
-        self._video_decoder = CodecContext.create("h264", "r")
+        self._startup_timeout_task: asyncio.Task | None = None
+        self._auto_open_task: asyncio.Task | None = None
+        self._status_channels: list = []
+        self._status_history: list[dict] = []
+        self._stream_ready = False
+        self._stream_failed = False
+        self._stopping = False
+        self._saw_manual_input = False
+
+        self._video_decoder = CodecContext.create(decoder_name, "r")
         self._audio_decoder = CodecContext.create("opus", "r")
         self._audio_decoder.sample_rate = 48000
         self._audio_decoder.layout = "stereo"
         self._resampler = AudioResampler(format="s16", layout="stereo", rate=48000)
+
+    def _emit_status(self, event: dict) -> None:
+        if event.get("type") == "STREAM_READY":
+            if self._stream_ready or self._stream_failed:
+                return
+            self._stream_ready = True
+        elif event.get("type") == "STREAM_FAILED":
+            if self._stream_failed or self._stopping:
+                return
+            self._stream_failed = True
+
+        self._status_history.append(event)
+        payload = json.dumps(event, ensure_ascii=False)
+        for ch in list(self._status_channels):
+            if getattr(ch, "readyState", None) == "open":
+                try:
+                    ch.send(payload)
+                except Exception:
+                    pass
+
+    def attach_status_channel(self, channel) -> None:
+        self._status_channels.append(channel)
+
+        def _flush() -> None:
+            for ev in list(self._status_history):
+                try:
+                    channel.send(json.dumps(ev, ensure_ascii=False))
+                except Exception:
+                    break
+
+        if getattr(channel, "readyState", None) == "open":
+            _flush()
+        elif hasattr(channel, "on"):
+            @channel.on("open")
+            def _on_open() -> None:
+                _flush()
+
+    async def _startup_watchdog(self) -> None:
+        timeout_sec = float(os.getenv("STREAM_CONNECT_TIMEOUT_SEC", "45"))
+        try:
+            await asyncio.sleep(timeout_sec)
+            if not self._stopping and not self._stream_ready and not self._stream_failed:
+                self._emit_status({
+                    "type": "STREAM_FAILED",
+                    "stage": "timeout",
+                    "message": "انتهت مهلة الاتصال بجهاز PlayStation. تأكد من أن الجهاز متصل بالإنترنت وفي وضع Rest Mode.",
+                })
+        except asyncio.CancelledError:
+            pass
+
+    async def _auto_open_game_after_ready(self) -> None:
+        try:
+            delay = float(os.getenv("AUTO_OPEN_GAME_DELAY_SEC", "2.0"))
+            await asyncio.sleep(delay)
+            if self._stopping or self._stream_failed or not self._stream_ready or self._saw_manual_input:
+                return
+            # Send a single short Cross (X) press so a highlighted game on PS5 home launches automatically
+            self.send_gamepad({"btns": [1]}, mark_manual=False)
+            await asyncio.sleep(0.12)
+            if not self._stopping and not self._saw_manual_input:
+                self.send_gamepad({"btns": [0]}, mark_manual=False)
+        except asyncio.CancelledError:
+            pass
 
     async def start(self) -> None:
         bridge_bin = shutil.which("chiaki-bridge")
@@ -431,11 +742,29 @@ class ChiakiSession:
             log.info("chiaki-bridge standby (set PSN_OAUTH_TOKEN/PSN_REFRESH_TOKEN+PSN_ACCOUNT_ID or PS5_HOST+PS5_REGIST_KEY)")
             return
 
+        self._emit_status({
+            "type": "STATUS",
+            "stage": "starting",
+            "message": "جاري البحث عن جهاز PlayStation...",
+            "progress": 15,
+        })
+
         child_env = os.environ.copy()
+        child_env["CHIAKI_RESOLUTION"] = str(self.quality_cfg["resolution"])
+        child_env["CHIAKI_FPS"] = str(self.quality_cfg["fps"])
+        child_env["CHIAKI_BITRATE"] = str(self.quality_cfg["chiaki_bitrate_kbps"])
+        child_env["CHIAKI_CODEC"] = self.chiaki_codec
+        child_env["CHIAKI_AUDIO_BUFFER_SIZE"] = os.getenv("CHIAKI_AUDIO_BUFFER_SIZE", "19200")
+
         if has_psn:
             fresh_token = self.psn_token if self._explicit_psn else await ensure_psn_access_token()
             if not fresh_token:
                 log.warning("PSN access token unavailable after refresh")
+                self._emit_status({
+                    "type": "STREAM_FAILED",
+                    "stage": "auth_error",
+                    "message": "تعذر تجديد رمز ربط PSN الخاص بالجهاز. يرجى إعادة ربط الحساب من لوحة المؤجّر.",
+                })
                 return
             child_env["PSN_OAUTH_TOKEN"] = fresh_token
             child_env["PSN_ACCOUNT_ID"] = self.psn_account_id
@@ -469,12 +798,30 @@ class ChiakiSession:
                 env=child_env,
                 limit=4 * 1024 * 1024,
             )
-            log.info("chiaki-bridge started (pid=%s)", self.proc.pid)
+            log.info(
+                "chiaki-bridge started (pid=%s, quality=%s, codec=%s)",
+                self.proc.pid,
+                self.quality_name,
+                self.chiaki_codec,
+            )
             self._tasks.append(asyncio.create_task(self._read_stdout()))
             self._tasks.append(asyncio.create_task(self._read_stderr()))
+            self._startup_timeout_task = asyncio.create_task(self._startup_watchdog())
+            self._tasks.append(self._startup_timeout_task)
         except Exception as exc:
             log.warning("failed to start chiaki-bridge: %s", exc)
             self.proc = None
+            self._emit_status({
+                "type": "STREAM_FAILED",
+                "stage": "spawn_error",
+                "message": "تعذر تشغيل محرك البث على الخادم.",
+            })
+
+    def _handle_stderr_line(self, decoded: str) -> None:
+        log.info("%s", decoded)
+        ev = translate_chiaki_stderr(decoded)
+        if ev:
+            self._emit_status(ev)
 
     async def _read_stderr(self) -> None:
         assert self.proc and self.proc.stderr
@@ -483,7 +830,14 @@ class ChiakiSession:
                 line = await self.proc.stderr.readline()
                 if not line:
                     break
-                log.info("%s", line.decode("utf-8", errors="replace").rstrip())
+                decoded = line.decode("utf-8", errors="replace").rstrip()
+                self._handle_stderr_line(decoded)
+            if not self._stopping and not self._stream_ready and not self._stream_failed:
+                self._emit_status({
+                    "type": "STREAM_FAILED",
+                    "stage": "process_exited",
+                    "message": "توقفت جلسة الاتصال بجهاز PlayStation قبل بدء البث. اضغط إعادة المحاولة.",
+                })
         except asyncio.CancelledError:
             pass
 
@@ -517,6 +871,22 @@ class ChiakiSession:
         try:
             for frame in self._video_decoder.decode(Packet(payload)):
                 _push_latest(self.video_queue, frame)
+                if not self._stream_ready:
+                    if self._startup_timeout_task and not self._startup_timeout_task.done():
+                        self._startup_timeout_task.cancel()
+                    self._emit_status({
+                        "type": "STREAM_READY",
+                        "stage": "ready",
+                        "message": "تم الاتصال بالبث المباشر",
+                        "progress": 100,
+                    })
+                    if self.auto_open_game and not self.allow_ps_button and self._auto_open_task is None:
+                        try:
+                            loop = asyncio.get_running_loop()
+                            self._auto_open_task = loop.create_task(self._auto_open_game_after_ready())
+                            self._tasks.append(self._auto_open_task)
+                        except RuntimeError:
+                            pass
         except Exception:
             pass
 
@@ -528,16 +898,29 @@ class ChiakiSession:
         except Exception:
             pass
 
-    def send_gamepad(self, state: dict) -> None:
-        if not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
-            return
-
+    def build_gamepad_mask(self, state: dict) -> int:
         btns_arr = state.get("btns") or []
         mask = 0
         for idx, bit in GAMEPAD_BUTTON_MAP:
             if idx < len(btns_arr) and btns_arr[idx]:
                 mask |= bit
+        if state.get("touchpad"):
+            mask |= CHIAKI_BUTTON_TOUCHPAD
+        if not self.allow_ps_button:
+            # Mandatory backend block on PS (Home) and Share (Create) for renters
+            mask &= ~(CHIAKI_BUTTON_PS | CHIAKI_BUTTON_SHARE)
+        else:
+            # Even in Host Test Mode, block Share while permitting PS so host can launch games
+            mask &= ~CHIAKI_BUTTON_SHARE
+        return mask
 
+    def send_gamepad(self, state: dict, *, mark_manual: bool = True) -> None:
+        if mark_manual:
+            self._saw_manual_input = True
+        if not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
+            return
+
+        mask = self.build_gamepad_mask(state)
         l2 = _clamp_u8(state.get("l2", 0.0))
         r2 = _clamp_u8(state.get("r2", 0.0))
         lx = _clamp_i16(state.get("lx", 0.0))
@@ -552,6 +935,7 @@ class ChiakiSession:
             pass
 
     async def stop(self) -> None:
+        self._stopping = True
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -572,7 +956,7 @@ class ChiakiSession:
 class BridgeVideoTrack(MediaStreamTrack):
     kind = "video"
 
-    def __init__(self, session: ChiakiSession, width: int = 1280, height: int = 720, fps: int = 30) -> None:
+    def __init__(self, session: ChiakiSession, width: int = 1280, height: int = 720, fps: int = 60) -> None:
         super().__init__()
         self.session = session
         self.width = width
@@ -581,6 +965,14 @@ class BridgeVideoTrack(MediaStreamTrack):
         self._start: float | None = None
         self._pts = 0
         self._time_base = fractions.Fraction(1, 90000)
+
+    def _make_black_frame(self) -> VideoFrame:
+        frame = VideoFrame(width=self.width, height=self.height, format="yuv420p")
+        # Y=0, U=128, V=128 produces pure black in YUV420p (all-zero YUV renders bright green)
+        for idx, plane in enumerate(frame.planes):
+            fill_byte = b"\x00" if idx == 0 else b"\x80"
+            plane.update(fill_byte * plane.buffer_size)
+        return frame
 
     async def recv(self) -> VideoFrame:
         try:
@@ -595,9 +987,7 @@ class BridgeVideoTrack(MediaStreamTrack):
             if self._start is None:
                 self._start = time.monotonic()
             self._pts += int(90000 / self.fps)
-            frame = VideoFrame(width=self.width, height=self.height, format="yuv420p")
-            for plane in frame.planes:
-                plane.update(bytes(plane.buffer_size))
+            frame = self._make_black_frame()
             frame.pts = self._pts
             frame.time_base = self._time_base
             return frame
@@ -617,7 +1007,7 @@ class BridgeAudioTrack(MediaStreamTrack):
 
     async def recv(self) -> AudioFrame:
         try:
-            frame = await asyncio.wait_for(self.session.audio_queue.get(), timeout=0.05)
+            frame = await asyncio.wait_for(self.session.audio_queue.get(), timeout=0.025)
             if self._start is None:
                 self._start = time.monotonic()
             self._pts += frame.samples
@@ -640,22 +1030,65 @@ class BridgeAudioTrack(MediaStreamTrack):
 @web.middleware
 async def cors_middleware(request: web.Request, handler) -> web.StreamResponse:
     origin = request.headers.get("Origin", "").rstrip("/")
-    allowed = get_allowed_origins()
-    allow_origin = origin if origin in allowed else "https://ps5-webrtc-bridge.pages.dev"
+    allowed = origin in get_allowed_origins()
 
     if request.method == "OPTIONS":
-        resp = web.Response(status=204)
+        resp: web.StreamResponse = web.Response(status=204 if allowed else 403)
     else:
         try:
             resp = await handler(request)
         except web.HTTPException as exc:
             resp = exc
 
-    resp.headers["Access-Control-Allow-Origin"] = allow_origin
-    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    if allowed:
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
     resp.headers["Vary"] = "Origin"
     return resp
+
+
+@web.middleware
+async def stream_auth_middleware(request: web.Request, handler) -> web.StreamResponse:
+    if request.path in ("/offer", "/ice-config"):
+        token = _extract_bearer_jwt(request)
+        request["stream_claims"] = verify_stream_token(token, _get_stream_bridge_secret())
+    return await handler(request)
+
+
+@dataclass(eq=False)
+class ActiveSession:
+    booking_id: str
+    console_id: str
+    exp: float
+    pc: RTCPeerConnection
+    session: ChiakiSession
+    channels: list = field(default_factory=list)
+    expiry_task: asyncio.Task | None = None
+    closed: bool = False
+
+    async def close(self, reason: str = "closed") -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if ACTIVE_BY_BOOKING.get(self.booking_id) is self:
+            ACTIVE_BY_BOOKING.pop(self.booking_id, None)
+        if ACTIVE_BY_CONSOLE.get(self.console_id) is self:
+            ACTIVE_BY_CONSOLE.pop(self.console_id, None)
+        PEER_CONNECTIONS.discard(self.pc)
+
+        current = asyncio.current_task()
+        if self.expiry_task and self.expiry_task is not current and not self.expiry_task.done():
+            self.expiry_task.cancel()
+
+        log.info("Closing session booking=%s console=%s (%s)", self.booking_id, self.console_id, reason)
+        for ch in self.channels:
+            try:
+                ch.close()
+            except Exception:
+                pass
+        await self.session.stop()
+        await self.pc.close()
 
 
 async def wait_ice_gathering(pc: RTCPeerConnection, timeout: float = 2.0) -> None:
@@ -678,8 +1111,10 @@ async def handle_health(_: web.Request) -> web.Response:
     return web.json_response({"status": "ok", "activePeers": len(PEER_CONNECTIONS)})
 
 
-async def handle_ice_config(_: web.Request) -> web.Response:
-    return web.json_response({"iceServers": build_ice_servers()})
+async def handle_ice_config(request: web.Request) -> web.Response:
+    claims = request["stream_claims"]
+    servers = build_ice_servers(token_exp=float(claims["exp"]), user_id=claims["userId"])
+    return web.json_response({"iceServers": servers})
 
 
 async def handle_psn_link(request: web.Request) -> web.Response:
@@ -751,81 +1186,197 @@ async def handle_psn_link(request: web.Request) -> web.Response:
 
 
 async def handle_offer(request: web.Request) -> web.Response:
-    sb_url, sb_key = _require_supabase_cfg()
-    user_jwt = _extract_bearer_jwt(request)
+    claims = request["stream_claims"]
 
-    async with ClientSession(timeout=ClientTimeout(total=15)) as http:
-        user_id = await _verify_supabase_user(http, sb_url, sb_key, user_jwt)
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    if not isinstance(payload, dict):
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+    sdp = payload.get("sdp")
+    sdp_type = payload.get("type")
+    if not isinstance(sdp, str) or sdp_type != "offer":
+        return web.json_response({"error": "Missing sdp or type='offer'"}, status=400)
+
+    is_host_test = bool(claims.get("isHostTest") is True)
+    booking_id = str(payload.get("booking_id") or "").strip()
+    if is_host_test and not booking_id:
+        booking_id = str(claims["bookingId"])
+    console_id = str(payload.get("console_id") or "").strip()
+    if not booking_id or not console_id:
+        return web.json_response({"error": "Missing booking_id or console_id"}, status=400)
+
+    if claims["bookingId"] != booking_id or claims["consoleId"] != console_id:
+        return web.json_response({"error": "Token scope does not match booking_id/console_id"}, status=403)
+
+    quality_name, quality_cfg = resolve_quality_preset(payload.get("quality"))
+    auto_open_default = os.getenv("AUTO_OPEN_GAME", "1").strip().lower() not in ("0", "false", "no")
+    auto_open_game = (
+        bool(payload.get("auto_open_game", auto_open_default))
+        and not is_host_test
+    )
+
+    token_exp = float(claims["exp"])
+
+    async with CONSOLE_LOCKS[console_id]:
+        existing_console = ACTIVE_BY_CONSOLE.get(console_id)
+        if existing_console is not None and existing_console.booking_id != booking_id:
+            return web.json_response({"error": "Console already has an active session"}, status=409)
+
+        existing_booking = ACTIVE_BY_BOOKING.get(booking_id)
+        if existing_booking is not None:
+            await existing_booking.close(reason="reconnected")
+
+        psn_token, psn_account_id = await resolve_console_psn_credentials(console_id)
+
+        apply_webrtc_bitrate(
+            quality_cfg["webrtc_min_bps"],
+            quality_cfg["webrtc_target_bps"],
+            quality_cfg["webrtc_max_bps"],
+        )
+
+        ice_servers = to_rtc_ice_servers(build_ice_servers(token_exp=token_exp, user_id=claims["userId"]))
+        pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=ice_servers))
+        session = ChiakiSession(
+            psn_token=psn_token,
+            psn_account_id=psn_account_id,
+            quality=quality_name,
+            allow_ps_button=is_host_test,
+            auto_open_game=auto_open_game,
+        )
+        await session.start()
+
+        active = ActiveSession(
+            booking_id=booking_id,
+            console_id=console_id,
+            exp=token_exp,
+            pc=pc,
+            session=session,
+        )
+        PEER_CONNECTIONS.add(pc)
+        ACTIVE_BY_BOOKING[booking_id] = active
+        ACTIVE_BY_CONSOLE[console_id] = active
+
+        async def _expire_at_deadline() -> None:
+            await asyncio.sleep(max(0.0, active.exp - time.time()))
+            await active.close(reason="token expired")
+
+        active.expiry_task = asyncio.create_task(_expire_at_deadline())
+
+        @pc.on("connectionstatechange")
+        async def on_connectionstatechange() -> None:
+            log.info("Peer connection state: %s", pc.connectionState)
+            if pc.connectionState in ("failed", "closed", "disconnected"):
+                await active.close(reason=f"pc {pc.connectionState}")
+
+        @pc.on("datachannel")
+        def on_datachannel(channel) -> None:
+            active.channels.append(channel)
+            if channel.label == "status":
+                session.attach_status_channel(channel)
+                return
+            if channel.label != "gamepad":
+                return
+
+            @channel.on("message")
+            def on_message(message) -> None:
+                if not isinstance(message, str):
+                    return
+                try:
+                    state = json.loads(message)
+                except Exception:
+                    return
+                if isinstance(state, dict):
+                    session.send_gamepad(state)
 
         try:
-            payload = await request.json()
+            await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type=sdp_type))
+            pc.addTrack(
+                BridgeVideoTrack(
+                    session,
+                    width=quality_cfg["width"],
+                    height=quality_cfg["height"],
+                    fps=quality_cfg["fps"],
+                )
+            )
+            pc.addTrack(BridgeAudioTrack(session))
+            _prefer_h264_codec(pc)
+
+            answer = await pc.createAnswer()
+            answer_sdp = _inject_sdp_video_bitrate(
+                answer.sdp,
+                quality_cfg["webrtc_min_bps"],
+                quality_cfg["webrtc_target_bps"],
+                quality_cfg["webrtc_max_bps"],
+            )
+            await pc.setLocalDescription(RTCSessionDescription(sdp=answer_sdp, type=answer.type))
+            await wait_ice_gathering(pc)
         except Exception:
-            return web.json_response({"error": "Invalid JSON body"}, status=400)
-        if not isinstance(payload, dict):
-            return web.json_response({"error": "Invalid JSON body"}, status=400)
-
-        sdp = payload.get("sdp")
-        sdp_type = payload.get("type")
-        if not isinstance(sdp, str) or sdp_type != "offer":
-            return web.json_response({"error": "Missing sdp or type='offer'"}, status=400)
-
-        console_id = str(payload.get("console_id") or request.query.get("console_id") or "").strip()
-        if not console_id:
-            return web.json_response({"error": "Missing console_id"}, status=400)
-
-        await _authorize_console_stream(http, sb_url, sb_key, user_id, console_id)
-
-    psn_token, psn_account_id = await resolve_console_psn_credentials(console_id)
-
-    ice_servers = to_rtc_ice_servers(build_ice_servers())
-    pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=ice_servers))
-    PEER_CONNECTIONS.add(pc)
-
-    session = ChiakiSession(psn_token=psn_token, psn_account_id=psn_account_id)
-    await session.start()
-
-    async def cleanup() -> None:
-        if pc in PEER_CONNECTIONS:
-            PEER_CONNECTIONS.discard(pc)
-            await session.stop()
-            await pc.close()
-
-    @pc.on("connectionstatechange")
-    async def on_connectionstatechange() -> None:
-        log.info("Peer connection state: %s", pc.connectionState)
-        if pc.connectionState in ("failed", "closed", "disconnected"):
-            await cleanup()
-
-    @pc.on("datachannel")
-    def on_datachannel(channel) -> None:
-        if channel.label != "gamepad":
-            return
-
-        @channel.on("message")
-        def on_message(message) -> None:
-            if not isinstance(message, str):
-                return
-            try:
-                state = json.loads(message)
-            except Exception:
-                return
-            if isinstance(state, dict):
-                session.send_gamepad(state)
-
-    await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type=sdp_type))
-    pc.addTrack(BridgeVideoTrack(session))
-    pc.addTrack(BridgeAudioTrack(session))
-
-    answer = await pc.createAnswer()
-    await pc.setLocalDescription(answer)
-    await wait_ice_gathering(pc)
+            await active.close(reason="offer negotiation failed")
+            raise
 
     return web.json_response(
         {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}
     )
 
 
+async def handle_internal_revoke(request: web.Request) -> web.Response:
+    secret = _get_stream_bridge_secret()
+    token = _extract_bearer_jwt(request)
+    if not secret or not hmac.compare_digest(token.encode("utf-8"), secret.encode("utf-8")):
+        raise _json_error(web.HTTPUnauthorized, "Invalid internal secret")
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+    if not isinstance(payload, dict):
+        return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+    booking_id = str(payload.get("bookingId") or payload.get("booking_id") or "").strip()
+    console_id = str(payload.get("consoleId") or payload.get("console_id") or "").strip()
+    if not booking_id and not console_id:
+        return web.json_response({"error": "Missing bookingId or consoleId"}, status=400)
+
+    targets: dict[int, ActiveSession] = {}
+    if booking_id and booking_id in ACTIVE_BY_BOOKING:
+        s = ACTIVE_BY_BOOKING[booking_id]
+        targets[id(s)] = s
+    if console_id and console_id in ACTIVE_BY_CONSOLE:
+        s = ACTIVE_BY_CONSOLE[console_id]
+        targets[id(s)] = s
+
+    matched_exp: float | None = None
+    revoked_ids: set[str] = set()
+    if booking_id:
+        revoked_ids.add(booking_id)
+
+    for active in targets.values():
+        revoked_ids.add(active.booking_id)
+        matched_exp = active.exp if matched_exp is None else max(matched_exp, active.exp)
+        await active.close(reason="revoked")
+
+    raw_exp = payload.get("exp")
+    if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool):
+        revoke_exp = float(raw_exp)
+    elif matched_exp is not None:
+        revoke_exp = matched_exp
+    else:
+        revoke_exp = time.time() + 86400
+
+    _prune_revoked_bookings(time.time())
+    for bid in revoked_ids:
+        REVOKED_BOOKINGS[bid] = max(REVOKED_BOOKINGS.get(bid, 0.0), revoke_exp)
+
+    return web.json_response({"ok": True, "closed": len(targets)})
+
+
 async def on_shutdown(_: web.Application) -> None:
+    sessions = list({id(s): s for s in list(ACTIVE_BY_BOOKING.values()) + list(ACTIVE_BY_CONSOLE.values())}.values())
+    if sessions:
+        await asyncio.gather(*(s.close(reason="shutdown") for s in sessions), return_exceptions=True)
     coros = [pc.close() for pc in list(PEER_CONNECTIONS)]
     PEER_CONNECTIONS.clear()
     if coros:
@@ -833,11 +1384,16 @@ async def on_shutdown(_: web.Application) -> None:
 
 
 def create_app() -> web.Application:
-    app = web.Application(middlewares=[cors_middleware])
+    is_prod = os.getenv("ENV", "production").strip().lower() not in ("dev", "development", "test", "local")
+    if is_prod and not _get_stream_bridge_secret():
+        raise RuntimeError("STREAM_BRIDGE_SECRET is required in production")
+
+    app = web.Application(middlewares=[cors_middleware, stream_auth_middleware])
     app.router.add_get("/health", handle_health)
     app.router.add_get("/ice-config", handle_ice_config)
     app.router.add_post("/psn/link", handle_psn_link)
     app.router.add_post("/offer", handle_offer)
+    app.router.add_post("/internal/revoke", handle_internal_revoke)
     app.on_shutdown.append(on_shutdown)
     return app
 

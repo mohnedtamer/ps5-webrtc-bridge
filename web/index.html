@@ -24,7 +24,10 @@
         <span>PX Raid</span>
       </h1>
       <p id="sessionStatusText" class="session-status" hidden></p>
-      <button id="startBtn" class="btn-primary" type="button" hidden>إعادة الاتصال</button>
+      <div id="loadingBarWrap" class="loading-bar-wrap" hidden>
+        <div id="loadingBarFill" class="loading-bar-fill"></div>
+      </div>
+      <button id="startBtn" class="btn-primary" type="button" hidden>إعادة المحاولة</button>
     </div>
 
     <header id="hud" class="hud" aria-label="أدوات التحكم">
@@ -41,6 +44,18 @@
       </div>
 
       <div class="hud-group hud-actions">
+        <label class="quality-wrap" aria-label="جودة البث">
+          <select id="qualitySelect" class="hud-select">
+            <option value="balanced" selected>سلس / متوازن (720p60)</option>
+            <option value="high">جودة عالية (1080p60)</option>
+            <option value="saver">توفير النت (720p30)</option>
+          </select>
+        </label>
+
+        <button id="touchToggleBtn" class="hud-btn" type="button" aria-pressed="false" aria-label="إظهار أو إخفاء يد التحكم باللمس">
+          <span class="btn-label">يد اللمس</span>
+        </button>
+
         <button id="muteBtn" class="hud-btn" type="button" aria-label="كتم أو تشغيل الصوت">
           <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M11 5 6 9H2v6h4l5 4V5Z" />
@@ -99,6 +114,8 @@
       </svg>
       <span>تشغيل الصوت</span>
     </button>
+
+    <div id="touchPadLayer" class="touch-layer" hidden></div>
 
     <div id="errorToast" class="error-toast" role="alert" hidden></div>
   </main>

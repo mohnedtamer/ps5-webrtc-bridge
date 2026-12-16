@@ -10,6 +10,9 @@
   const video = document.getElementById("remoteVideo");
   const startBtn = document.getElementById("startBtn");
   const sessionStatusText = document.getElementById("sessionStatusText");
+  const loadingBarWrap = document.getElementById("loadingBarWrap");
+  const loadingBarFill = document.getElementById("loadingBarFill");
+  const qualitySelect = document.getElementById("qualitySelect");
   const sessionBtn = document.getElementById("sessionBtn");
   const muteBtn = document.getElementById("muteBtn");
   const autoplayAudioBtn = document.getElementById("autoplayAudioBtn");
@@ -31,6 +34,11 @@
   let bookingTimer = null;
   let endTimer = null;
   let videoNativeFs = false;
+  let streamReady = false;
+  let selectedQuality = localStorage.getItem("pxraid_quality") || "balanced";
+  if (qualitySelect && ["balanced", "high", "saver"].includes(selectedQuality)) {
+    qualitySelect.value = selectedQuality;
+  }
 
   function parseBookingTime(raw) {
     if (raw == null || raw === "") return null;
@@ -57,10 +65,18 @@
     return new Intl.DateTimeFormat("ar", { hour: "2-digit", minute: "2-digit" }).format(ms);
   }
 
-  function setIdleStatus(text, showRetryBtn) {
+  function setIdleStatus(text, showRetryBtn, progressPct = null) {
     sessionStatusText.textContent = text || "";
     sessionStatusText.hidden = !text;
     startBtn.hidden = !showRetryBtn;
+    if (loadingBarWrap && loadingBarFill) {
+      if (progressPct == null || showRetryBtn) {
+        loadingBarWrap.hidden = true;
+      } else {
+        loadingBarWrap.hidden = false;
+        loadingBarFill.style.width = `${Math.max(8, Math.min(100, progressPct))}%`;
+      }
+    }
   }
 
   function isFullscreen() {
@@ -224,6 +240,7 @@
 
   function disconnect(manual = false) {
     clearTimeout(hudTimer);
+    streamReady = false;
     stage.classList.remove("hud-hidden", "has-stream");
     autoplayAudioBtn.hidden = true;
     if (window.PX_GAMEPAD) window.PX_GAMEPAD.setDataChannel(null);
@@ -234,7 +251,7 @@
     video.srcObject = null;
     setState("disconnected", "غير متصل");
     if (manual) {
-      setIdleStatus("تم إنهاء الجلسة", true);
+      setIdleStatus("تم إنهاء الجلسة", true, null);
     }
   }
 
@@ -251,8 +268,9 @@
     }
 
     showError("");
+    streamReady = false;
     setState("connecting", "جاري الاتصال");
-    setIdleStatus("جاري الاتصال بالبث", false);
+    setIdleStatus("جاري البحث عن جهاز PlayStation...", false, 15);
 
     try {
       const iceServers = await fetchIceServers();
@@ -260,6 +278,35 @@
 
       pc.addTransceiver("video", { direction: "recvonly" });
       pc.addTransceiver("audio", { direction: "recvonly" });
+
+      const statusDc = pc.createDataChannel("status", { ordered: true });
+      statusDc.onmessage = (evt) => {
+        if (typeof evt.data !== "string") return;
+        let msg = null;
+        try {
+          msg = JSON.parse(evt.data);
+        } catch (_) {
+          return;
+        }
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "STATUS") {
+          if (!streamReady) {
+            setIdleStatus(msg.message || "جاري الاتصال...", false, typeof msg.progress === "number" ? msg.progress : 45);
+          }
+        } else if (msg.type === "STREAM_READY") {
+          streamReady = true;
+          stage.classList.add("has-stream");
+          setState("connected", "متصل");
+          setIdleStatus("", false, null);
+          revealHud();
+        } else if (msg.type === "STREAM_FAILED") {
+          const reason = msg.message || "تعذر الاتصال بجهاز PlayStation";
+          showError(reason);
+          disconnect();
+          setState("error", "خطأ");
+          setIdleStatus(reason, true, null);
+        }
+      };
 
       const dc = pc.createDataChannel("gamepad", { ordered: false, maxRetransmits: 0 });
       if (window.PX_GAMEPAD) window.PX_GAMEPAD.setDataChannel(dc);
@@ -270,8 +317,6 @@
         } else if (!event.streams[0]) {
           video.srcObject.addTrack(event.track);
         }
-        stage.classList.add("has-stream");
-        revealHud();
 
         try {
           await video.play();
@@ -288,12 +333,14 @@
         if (!pc) return;
         const s = pc.connectionState;
         if (s === "connected") {
-          setState("connected", "متصل");
-          revealHud();
+          if (streamReady) {
+            setState("connected", "متصل");
+            revealHud();
+          }
         } else if (s === "failed" || s === "disconnected" || s === "closed") {
           if (s === "failed") showError("فشل اتصال WebRTC");
           disconnect();
-          setIdleStatus("انقطع الاتصال", true);
+          setIdleStatus("انقطع الاتصال", true, null);
         }
       };
 
@@ -307,6 +354,7 @@
         body: JSON.stringify({
           sdp: pc.localDescription.sdp,
           type: pc.localDescription.type,
+          quality: selectedQuality,
         }),
       });
       if (!res.ok) throw new Error(`فشل إرسال Offer (${res.status})`);
@@ -320,7 +368,7 @@
       showError(err && err.message ? err.message : "تعذر الاتصال");
       disconnect();
       setState("error", "خطأ");
-      setIdleStatus("تعذر الاتصال بالبث", true);
+      setIdleStatus("تعذر الاتصال بالبث", true, null);
     }
   }
 
@@ -357,6 +405,16 @@
   // Events
   startBtn.addEventListener("click", connect);
   sessionBtn.addEventListener("click", () => (pc ? disconnect(true) : connect()));
+  if (qualitySelect) {
+    qualitySelect.addEventListener("change", () => {
+      selectedQuality = qualitySelect.value || "balanced";
+      localStorage.setItem("pxraid_quality", selectedQuality);
+      if (pc) {
+        disconnect(false);
+        connect();
+      }
+    });
+  }
 
   function unmuteFromGesture() {
     video.muted = false;

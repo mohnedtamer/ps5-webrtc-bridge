@@ -3,6 +3,7 @@
 
 import base64
 import json
+import secrets
 import sys
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlencode, urlparse
@@ -17,7 +18,7 @@ SCOPE = (
     "pushNotification:webSocket.desktop.connect "
     "sessionManager:remotePlaySession.system.update"
 )
-AUTHORIZE_URL = (
+AUTHORIZE_BASE_URL = (
     "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/authorize"
     f"?service_entity=urn:service-entity:psn"
     f"&response_type=code"
@@ -30,9 +31,20 @@ AUTHORIZE_URL = (
     f"&layout_type=popup"
     f"&smcid=remoteplay"
     f"&prompt=always"
-    f"&PlatformPrivacyWs1=minimal&"
+    f"&PlatformPrivacyWs1=minimal"
 )
 TOKEN_URL = "https://auth.api.sonyentertainmentnetwork.com/2.0/oauth/token"
+
+
+def generate_psn_duid() -> str:
+    return "0000000700410080" + secrets.token_hex(16)
+
+
+def build_authorize_url() -> str:
+    return f"{AUTHORIZE_BASE_URL}&duid={generate_psn_duid()}"
+
+
+AUTHORIZE_URL = build_authorize_url()
 
 
 def _basic_auth_header() -> str:
@@ -51,7 +63,7 @@ def _http_json(req: Request) -> dict:
 
 def main() -> int:
     print("\n1) Open this official Sony login URL in your browser:\n")
-    print(AUTHORIZE_URL)
+    print(build_authorize_url())
     print("\n2) After signing in, paste the full redirect URL from your browser address bar:")
     redirect_input = input("> ").strip()
 

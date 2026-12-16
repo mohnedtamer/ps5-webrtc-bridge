@@ -17,8 +17,11 @@
 #include <chiaki/remote/holepunch.h>
 #include <chiaki/session.h>
 
+#define CHIAKI_BRIDGE_AUDIO_BUFFER_SIZE 19200u
+
 static pthread_mutex_t g_out_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile sig_atomic_t g_running = 1;
+static unsigned int g_audio_buffer_size = CHIAKI_BRIDGE_AUDIO_BUFFER_SIZE;
 
 static void write_packet(uint8_t type, const void *data, uint32_t len)
 {
@@ -60,13 +63,15 @@ static void on_audio_header(ChiakiAudioHeader *header, void *user)
 {
     (void)user;
     if (!header) return;
-    uint8_t payload[10];
+    uint8_t payload[14];
     payload[0] = header->channels;
     payload[1] = header->bits;
     uint32_t rate = header->rate;
     uint32_t fsize = header->frame_size;
+    uint32_t abuf = g_audio_buffer_size;
     memcpy(payload + 2, &rate, 4);
     memcpy(payload + 6, &fsize, 4);
+    memcpy(payload + 10, &abuf, 4);
     write_packet('H', payload, sizeof(payload));
 }
 
@@ -191,14 +196,73 @@ static ChiakiHolepunchSession setup_psn_holepunch(
 
     if ((err = chiaki_holepunch_session_create(hp)) != CHIAKI_ERR_SUCCESS ||
         (err = holepunch_session_create_offer(hp)) != CHIAKI_ERR_SUCCESS ||
-        (err = chiaki_holepunch_session_start(hp, device_uid, CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5)) != CHIAKI_ERR_SUCCESS ||
-        (err = chiaki_holepunch_session_punch_hole(hp, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL)) != CHIAKI_ERR_SUCCESS) {
+        (err = chiaki_holepunch_session_start(hp, device_uid, CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5)) != CHIAKI_ERR_SUCCESS) {
         fprintf(stderr, "[chiaki-bridge] PSN holepunch setup failed: %s\n", chiaki_error_string(err));
         chiaki_holepunch_session_fini(hp);
         return NULL;
     }
 
+    fprintf(stderr, "[chiaki-bridge] Punching hole...\n");
+    fflush(stderr);
+    if ((err = chiaki_holepunch_session_punch_hole(hp, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL)) != CHIAKI_ERR_SUCCESS) {
+        fprintf(stderr, "[chiaki-bridge] Failed to punch hole: %s\n", chiaki_error_string(err));
+        chiaki_holepunch_session_fini(hp);
+        return NULL;
+    }
+    fprintf(stderr, "[chiaki-bridge] Ctrl connected\n");
+    fflush(stderr);
+
     return hp;
+}
+
+static unsigned int parse_positive_uint(const char *val, unsigned int fallback)
+{
+    if (!val || !*val) return fallback;
+    char *end = NULL;
+    unsigned long parsed = strtoul(val, &end, 10);
+    if (end == val || parsed == 0 || parsed > 1000000UL) return fallback;
+    return (unsigned int)parsed;
+}
+
+static void configure_video_profile(ChiakiConnectVideoProfile *profile)
+{
+    const char *res_env = getenv("CHIAKI_RESOLUTION");
+    const char *fps_env = getenv("CHIAKI_FPS");
+    const char *bitrate_env = getenv("CHIAKI_BITRATE");
+    const char *codec_env = getenv("CHIAKI_CODEC");
+
+    ChiakiVideoResolutionPreset res_preset = CHIAKI_VIDEO_RESOLUTION_PRESET_720p;
+    if (res_env && strcmp(res_env, "1080p") == 0) {
+        res_preset = CHIAKI_VIDEO_RESOLUTION_PRESET_1080p;
+    }
+
+    ChiakiVideoFPSPreset fps_preset = CHIAKI_VIDEO_FPS_PRESET_60;
+    if (fps_env && strcmp(fps_env, "30") == 0) {
+        fps_preset = CHIAKI_VIDEO_FPS_PRESET_30;
+    }
+
+    chiaki_connect_video_profile_preset(profile, res_preset, fps_preset);
+
+    unsigned int bitrate = parse_positive_uint(bitrate_env, 10000u);
+    if (bitrate > 0) {
+        profile->bitrate = bitrate;
+    }
+
+    if (codec_env && (strcmp(codec_env, "h265") == 0 || strcmp(codec_env, "hevc") == 0)) {
+        profile->codec = CHIAKI_CODEC_H265;
+    } else {
+        profile->codec = CHIAKI_CODEC_H264;
+    }
+
+    fprintf(stderr,
+            "[chiaki-bridge] video_profile=%ux%u@%ufps bitrate=%ukbps codec=%s audio_buffer_size=%u\n",
+            profile->width,
+            profile->height,
+            profile->max_fps,
+            profile->bitrate,
+            chiaki_codec_name(profile->codec),
+            g_audio_buffer_size);
+    fflush(stderr);
 }
 
 int main(void)
@@ -209,6 +273,7 @@ int main(void)
     const char *host = getenv("PS5_HOST");
     const char *regist_key = getenv("PS5_REGIST_KEY");
     const char *morning_b64 = getenv("PS5_MORNING");
+    g_audio_buffer_size = parse_positive_uint(getenv("CHIAKI_AUDIO_BUFFER_SIZE"), CHIAKI_BRIDGE_AUDIO_BUFFER_SIZE);
 
     bool use_psn = (psn_token && *psn_token && psn_account_id && *psn_account_id);
     bool use_local = (host && *host && regist_key && *regist_key);
@@ -256,11 +321,7 @@ int main(void)
         decode_bytes_b64_or_hex(morning_b64, info.morning, sizeof(info.morning));
     }
 
-    chiaki_connect_video_profile_preset(
-        &info.video_profile,
-        CHIAKI_VIDEO_RESOLUTION_PRESET_1080p,
-        CHIAKI_VIDEO_FPS_PRESET_30
-    );
+    configure_video_profile(&info.video_profile);
     info.video_profile_auto_downgrade = true;
     info.enable_dualsense = true;
 
