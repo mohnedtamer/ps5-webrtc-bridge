@@ -339,10 +339,16 @@ def verify_stream_token(token: str, secret: str, now: float | None = None) -> di
 
 
 async def _verify_supabase_user(http: ClientSession, sb_url: str, sb_key: str, user_jwt: str) -> str:
-    user_headers = {"apikey": sb_key, "Authorization": f"Bearer {user_jwt}"}
+    anon_key = os.getenv("SUPABASE_ANON_KEY", "").strip() or sb_key
+    user_headers = {"apikey": anon_key, "Authorization": f"Bearer {user_jwt}"}
     async with http.get(f"{sb_url}/auth/v1/user", headers=user_headers) as resp:
         if resp.status != 200:
-            raise _json_error(web.HTTPUnauthorized, "Invalid Supabase user token")
+            body = await resp.text()
+            log.warning("Supabase /auth/v1/user failed (%s): %s", resp.status, body[:300])
+            raise _json_error(
+                web.HTTPUnauthorized,
+                f"Invalid Supabase user token (status={resp.status})",
+            )
         user_data = await resp.json()
     user_id = str(user_data.get("id") or "").strip()
     if not user_id:
