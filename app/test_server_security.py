@@ -120,11 +120,21 @@ def _install_stubs() -> None:
             uv_sz = (width // 2) * (height // 2)
             self.planes = [FakePlane(y_sz), FakePlane(uv_sz), FakePlane(uv_sz)]
 
+    class FakePacket:
+        def __init__(self, data: bytes = b"") -> None:
+            self.data = bytes(data)
+            self.pts = None
+            self.dts = None
+            self.time_base = None
+
+        def __bytes__(self) -> bytes:
+            return self.data
+
     av = types.ModuleType("av")
     av.AudioFrame = object
     av.AudioResampler = lambda **_: None
     av.CodecContext = types.SimpleNamespace(create=lambda *_: types.SimpleNamespace(decode=lambda _p: []))
-    av.Packet = lambda b: b
+    av.Packet = FakePacket
     av.VideoFrame = FakeVideoFrame
 
     sys.modules["aiohttp"] = aiohttp
@@ -424,6 +434,106 @@ class ServerSecurityTests(unittest.TestCase):
                 server.ChiakiSession.start = orig_start
 
         asyncio.run(_run())
+
+    def test_h264_passthrough_annexb_sps_pps_and_track_recv(self) -> None:
+        orig_h264_mod = server._aiortc_h264
+        orig_codec_env = os.environ.get("CHIAKI_CODEC")
+        orig_pt_env = os.environ.get("H264_PASSTHROUGH")
+        orig_br_env = os.environ.get("CHIAKI_BITRATE")
+        server._aiortc_h264 = types.SimpleNamespace(
+            H264Encoder=types.SimpleNamespace(pack=lambda _pkt: ([], 0)),
+            MIN_BITRATE=2_500_000,
+            DEFAULT_BITRATE=3_800_000,
+            MAX_BITRATE=4_500_000,
+        )
+        os.environ["CHIAKI_CODEC"] = "h264"
+        os.environ["H264_PASSTHROUGH"] = "1"
+        os.environ.pop("CHIAKI_BITRATE", None)
+        try:
+            session = server.ChiakiSession(quality="balanced")
+            self.assertTrue(session.h264_passthrough)
+            self.assertIsNone(session._video_decoder)
+            self.assertEqual(session.effective_chiaki_bitrate_kbps, 3800)
+
+            sps = b"\x67\x42\xe0\x1f\xaa"
+            pps = b"\x68\xce\x38\x80"
+            idr = b"\x65\x88\x84\x21"
+            p_frame = b"\x41\x9a\x22\x10"
+
+            # Standalone SPS+PPS buffer is cached and not queued alone.
+            session._passthrough_video(b"\x00\x00\x00\x01" + sps + b"\x00\x00\x01" + pps)
+            self.assertTrue(session.video_queue.empty())
+            self.assertFalse(session._stream_ready)
+
+            # IDR without inline SPS/PPS gets cached SPS+PPS prepended.
+            session._passthrough_video(b"\x00\x00\x00\x01" + idr)
+            self.assertFalse(session.video_queue.empty())
+            self.assertTrue(session._stream_ready)
+            self.assertTrue(session._queued_is_keyframe)
+
+            # Trailing P-frame must not evict unconsumed IDR keyframe.
+            session._passthrough_video(b"\x00\x00\x00\x01" + p_frame)
+
+            async def _recv_checks() -> None:
+                track = server.BridgeVideoTrack(session, width=1280, height=720, fps=60)
+                pkt1 = await track.recv()
+                self.assertIsInstance(pkt1, server.Packet)
+                self.assertEqual(
+                    bytes(pkt1),
+                    b"\x00\x00\x00\x01" + sps + b"\x00\x00\x00\x01" + pps + b"\x00\x00\x00\x01" + idr,
+                )
+                self.assertEqual(pkt1.pts, pkt1.dts)
+                self.assertGreater(pkt1.pts, 0)
+
+                # Subsequent P-frame should NOT prepend SPS/PPS again.
+                session._passthrough_video(b"\x00\x00\x00\x01" + p_frame)
+                pkt2 = await track.recv()
+                self.assertEqual(bytes(pkt2), b"\x00\x00\x00\x01" + p_frame)
+                self.assertGreater(pkt2.pts, pkt1.pts)
+
+            asyncio.run(_recv_checks())
+
+            # HEVC or disabled flag falls back to decoder path.
+            os.environ["CHIAKI_CODEC"] = "h265"
+            hevc_session = server.ChiakiSession(quality="balanced")
+            self.assertFalse(hevc_session.h264_passthrough)
+            self.assertIsNotNone(hevc_session._video_decoder)
+
+            os.environ["CHIAKI_CODEC"] = "h264"
+            os.environ["H264_PASSTHROUGH"] = "0"
+            no_pt_session = server.ChiakiSession(quality="balanced")
+            self.assertFalse(no_pt_session.h264_passthrough)
+            self.assertIsNotNone(no_pt_session._video_decoder)
+        finally:
+            server._aiortc_h264 = orig_h264_mod
+            if orig_codec_env is None:
+                os.environ.pop("CHIAKI_CODEC", None)
+            else:
+                os.environ["CHIAKI_CODEC"] = orig_codec_env
+            if orig_pt_env is None:
+                os.environ.pop("H264_PASSTHROUGH", None)
+            else:
+                os.environ["H264_PASSTHROUGH"] = orig_pt_env
+            if orig_br_env is None:
+                os.environ.pop("CHIAKI_BITRATE", None)
+            else:
+                os.environ["CHIAKI_BITRATE"] = orig_br_env
+
+    def test_sdp_negotiated_h264_detection(self) -> None:
+        h264_sdp = (
+            "v=0\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n"
+            "a=rtpmap:96 H264/90000\r\n"
+            "a=rtpmap:97 VP8/90000\r\n"
+        )
+        vp8_sdp = (
+            "v=0\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 97 96\r\n"
+            "a=rtpmap:96 H264/90000\r\n"
+            "a=rtpmap:97 VP8/90000\r\n"
+        )
+        self.assertTrue(server._sdp_negotiated_h264(h264_sdp))
+        self.assertFalse(server._sdp_negotiated_h264(vp8_sdp))
 
 
 if __name__ == "__main__":

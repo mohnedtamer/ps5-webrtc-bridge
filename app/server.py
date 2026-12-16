@@ -590,6 +590,67 @@ def _prefer_h264_codec(pc: RTCPeerConnection) -> None:
         pass
 
 
+def _h264_pack_supported() -> bool:
+    encoder_cls = getattr(_aiortc_h264, "H264Encoder", None) if _aiortc_h264 is not None else None
+    return encoder_cls is not None and callable(getattr(encoder_cls, "pack", None))
+
+
+def _is_h264_passthrough_enabled(chiaki_codec: str) -> bool:
+    if chiaki_codec != "h264":
+        return False
+    raw = os.getenv("H264_PASSTHROUGH", "1").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return _h264_pack_supported()
+
+
+def _sdp_negotiated_h264(sdp: str) -> bool:
+    in_video = False
+    primary_pt: str | None = None
+    h264_pts: set[str] = set()
+    for line in sdp.splitlines():
+        if line.startswith("m=video "):
+            in_video = True
+            parts = line.split()
+            primary_pt = parts[3] if len(parts) > 3 else None
+            continue
+        if line.startswith("m="):
+            if in_video:
+                break
+            continue
+        if in_video:
+            m = re.match(r"^a=rtpmap:(\d+)\s+H264/", line, re.IGNORECASE)
+            if m:
+                h264_pts.add(m.group(1))
+    return primary_pt is not None and primary_pt in h264_pts
+
+
+def _split_annexb_nalus(data: bytes) -> list[bytes]:
+    """Split an Annex-B H.264 byte stream into individual NAL units (without start codes)."""
+    nalus: list[bytes] = []
+    n = len(data)
+    i = 0
+    start = -1
+    while i < n:
+        pos = data.find(b"\x00\x00\x01", i)
+        if pos == -1:
+            break
+        sc_start = pos - 1 if (pos > 0 and data[pos - 1] == 0) else pos
+        while sc_start > max(0, start) and data[sc_start - 1] == 0:
+            sc_start -= 1
+        if start != -1 and sc_start > start:
+            nalu = data[start:sc_start]
+            if nalu:
+                nalus.append(nalu)
+        start = pos + 3
+        i = start
+    if start != -1 and start < n:
+        nalu = data[start:]
+        if nalu:
+            nalus.append(nalu)
+    return nalus
+
+
 def _inject_sdp_video_bitrate(sdp: str, min_bps: int, target_bps: int, max_bps: int) -> str:
     min_kbps = max(100, min_bps // 1000)
     start_kbps = max(min_kbps, target_bps // 1000)
@@ -712,9 +773,11 @@ class ChiakiSession:
 
         raw_codec = os.getenv("CHIAKI_CODEC", "h264").strip().lower()
         self.chiaki_codec = "h265" if raw_codec in ("h265", "hevc") else "h264"
-        decoder_name = "hevc" if self.chiaki_codec == "h265" else "h264"
+        self._decoder_name = "hevc" if self.chiaki_codec == "h265" else "h264"
+        self.h264_passthrough = _is_h264_passthrough_enabled(self.chiaki_codec)
+        self.effective_chiaki_bitrate_kbps = self._resolve_chiaki_bitrate_kbps()
 
-        self.video_queue: asyncio.Queue[VideoFrame] = asyncio.Queue(maxsize=1)
+        self.video_queue: asyncio.Queue[VideoFrame | Packet] = asyncio.Queue(maxsize=1)
         self.audio_queue: asyncio.Queue[AudioFrame] = asyncio.Queue(maxsize=20)
         self._tasks: list[asyncio.Task] = []
         self._startup_timeout_task: asyncio.Task | None = None
@@ -726,7 +789,31 @@ class ChiakiSession:
         self._stopping = False
         self._saw_manual_input = False
 
-        self._video_decoder = CodecContext.create(decoder_name, "r")
+        self._cached_sps: bytes | None = None
+        self._cached_pps: bytes | None = None
+        self._emitted_first_au = False
+        self._queued_is_keyframe = False
+
+        self._video_decoder = None
+        if not self.h264_passthrough:
+            self._ensure_video_decoder()
+        self._audio_decoder = CodecContext.create("opus", "r")
+        self._audio_decoder.sample_rate = 48000
+        self._audio_decoder.layout = "stereo"
+        self._resampler = AudioResampler(format="s16", layout="stereo", rate=48000)
+
+    def _resolve_chiaki_bitrate_kbps(self) -> int:
+        override = os.getenv("CHIAKI_BITRATE", "").strip()
+        if override.isdigit() and int(override) > 0:
+            return int(override)
+        if self.h264_passthrough:
+            return max(500, int(self.quality_cfg["webrtc_target_bps"] // 1000))
+        return int(self.quality_cfg["chiaki_bitrate_kbps"])
+
+    def _ensure_video_decoder(self) -> None:
+        if self._video_decoder is not None:
+            return
+        self._video_decoder = CodecContext.create(self._decoder_name, "r")
         try:
             self._video_decoder.thread_type = "SLICE"
         except Exception:
@@ -736,10 +823,12 @@ class ChiakiSession:
             self._video_decoder.flags = int(getattr(self._video_decoder, "flags", 0)) | 0x00080000
         except Exception:
             pass
-        self._audio_decoder = CodecContext.create("opus", "r")
-        self._audio_decoder.sample_rate = 48000
-        self._audio_decoder.layout = "stereo"
-        self._resampler = AudioResampler(format="s16", layout="stereo", rate=48000)
+
+    def set_h264_passthrough(self, enabled: bool) -> None:
+        want = bool(enabled) and _is_h264_passthrough_enabled(self.chiaki_codec)
+        if not want:
+            self._ensure_video_decoder()
+        self.h264_passthrough = want
 
     def _emit_status(self, event: dict) -> None:
         if event.get("type") == "STREAM_READY":
@@ -822,7 +911,7 @@ class ChiakiSession:
         child_env = os.environ.copy()
         child_env["CHIAKI_RESOLUTION"] = str(self.quality_cfg["resolution"])
         child_env["CHIAKI_FPS"] = str(self.quality_cfg["fps"])
-        child_env["CHIAKI_BITRATE"] = str(self.quality_cfg["chiaki_bitrate_kbps"])
+        child_env["CHIAKI_BITRATE"] = str(self.effective_chiaki_bitrate_kbps)
         child_env["CHIAKI_CODEC"] = self.chiaki_codec
         child_env["CHIAKI_AUDIO_BUFFER_SIZE"] = os.getenv("CHIAKI_AUDIO_BUFFER_SIZE", "19200")
 
@@ -869,10 +958,12 @@ class ChiakiSession:
                 limit=4 * 1024 * 1024,
             )
             log.info(
-                "chiaki-bridge started (pid=%s, quality=%s, codec=%s)",
+                "chiaki-bridge started (pid=%s, quality=%s, codec=%s, passthrough=%s, bitrate=%skbps)",
                 self.proc.pid,
                 self.quality_name,
                 self.chiaki_codec,
+                self.h264_passthrough,
+                self.effective_chiaki_bitrate_kbps,
             )
             self._tasks.append(asyncio.create_task(self._read_stdout()))
             self._tasks.append(asyncio.create_task(self._read_stderr()))
@@ -921,7 +1012,10 @@ class ChiakiSession:
                 payload = await self.proc.stdout.readexactly(length) if length else b""
 
                 if pkt_type == "V":
-                    self._decode_video(payload)
+                    if self.h264_passthrough:
+                        self._passthrough_video(payload)
+                    else:
+                        self._decode_video(payload)
                     # Yield so BridgeVideoTrack.recv() / RTP sender can consume the latest frame immediately.
                     await asyncio.sleep(0)
                 elif pkt_type == "A":
@@ -939,26 +1033,83 @@ class ChiakiSession:
         except Exception as exc:
             log.warning("chiaki-bridge stream reader stopped: %s", exc)
 
+    def _mark_stream_ready(self) -> None:
+        if self._stream_ready:
+            return
+        if self._startup_timeout_task and not self._startup_timeout_task.done():
+            self._startup_timeout_task.cancel()
+        self._emit_status({
+            "type": "STREAM_READY",
+            "stage": "ready",
+            "message": "تم الاتصال بالبث المباشر",
+            "progress": 100,
+        })
+        if self.auto_open_game and not self.allow_ps_button and self._auto_open_task is None:
+            try:
+                loop = asyncio.get_running_loop()
+                self._auto_open_task = loop.create_task(self._auto_open_game_after_ready())
+                self._tasks.append(self._auto_open_task)
+            except RuntimeError:
+                pass
+
+    def _prepare_h264_passthrough_au(self, payload: bytes) -> tuple[bytes | None, bool]:
+        nalus = _split_annexb_nalus(payload)
+        if not nalus:
+            return None, False
+
+        has_sps = False
+        has_pps = False
+        has_idr = False
+        has_vcl = False
+        for nalu in nalus:
+            nal_type = nalu[0] & 0x1F
+            if nal_type == 7:
+                has_sps = True
+                self._cached_sps = nalu
+            elif nal_type == 8:
+                has_pps = True
+                self._cached_pps = nalu
+            elif nal_type == 5:
+                has_idr = True
+                has_vcl = True
+            elif nal_type in (1, 2, 3, 4):
+                has_vcl = True
+
+        if not has_vcl:
+            return None, False
+
+        au_bytes = payload
+        if has_idr or not self._emitted_first_au:
+            prefix = bytearray()
+            if not has_sps and self._cached_sps is not None:
+                prefix += b"\x00\x00\x00\x01" + self._cached_sps
+            if not has_pps and self._cached_pps is not None:
+                prefix += b"\x00\x00\x00\x01" + self._cached_pps
+            if prefix:
+                au_bytes = bytes(prefix) + payload
+
+        self._emitted_first_au = True
+        return au_bytes, has_idr
+
+    def _passthrough_video(self, payload: bytes) -> None:
+        au_bytes, is_keyframe = self._prepare_h264_passthrough_au(payload)
+        if au_bytes is None:
+            return
+        if self.video_queue.full() and self._queued_is_keyframe and not is_keyframe:
+            # Preserve an unconsumed IDR keyframe rather than dropping it for a P-frame.
+            return
+        _push_latest(self.video_queue, Packet(au_bytes))
+        self._queued_is_keyframe = is_keyframe
+        self._mark_stream_ready()
+
     def _decode_video(self, payload: bytes) -> None:
+        self._ensure_video_decoder()
+        assert self._video_decoder is not None
         try:
             for frame in self._video_decoder.decode(Packet(payload)):
                 _push_latest(self.video_queue, frame)
-                if not self._stream_ready:
-                    if self._startup_timeout_task and not self._startup_timeout_task.done():
-                        self._startup_timeout_task.cancel()
-                    self._emit_status({
-                        "type": "STREAM_READY",
-                        "stage": "ready",
-                        "message": "تم الاتصال بالبث المباشر",
-                        "progress": 100,
-                    })
-                    if self.auto_open_game and not self.allow_ps_button and self._auto_open_task is None:
-                        try:
-                            loop = asyncio.get_running_loop()
-                            self._auto_open_task = loop.create_task(self._auto_open_game_after_ready())
-                            self._tasks.append(self._auto_open_task)
-                        except RuntimeError:
-                            pass
+                self._queued_is_keyframe = False
+                self._mark_stream_ready()
         except Exception:
             pass
 
@@ -1056,14 +1207,28 @@ class BridgeVideoTrack(MediaStreamTrack):
         self._pts = pts
         return pts
 
-    async def recv(self) -> VideoFrame:
-        try:
-            frame = await asyncio.wait_for(self.session.video_queue.get(), timeout=0.5)
-        except asyncio.TimeoutError:
-            frame = self._make_black_frame()
-        frame.pts = self._next_pts()
-        frame.time_base = self._time_base
-        return frame
+    async def recv(self) -> VideoFrame | Packet:
+        while True:
+            try:
+                item = await asyncio.wait_for(self.session.video_queue.get(), timeout=0.5)
+                self.session._queued_is_keyframe = False
+                break
+            except asyncio.TimeoutError:
+                if (
+                    self.session.h264_passthrough
+                    and not self.session._stopping
+                    and getattr(self, "readyState", "live") == "live"
+                ):
+                    # Avoid triggering libx264 encoder initialization while waiting for H.264 packets.
+                    continue
+                item = self._make_black_frame()
+                break
+        pts = self._next_pts()
+        item.pts = pts
+        if isinstance(item, Packet):
+            item.dts = pts
+        item.time_base = self._time_base
+        return item
 
 
 class BridgeAudioTrack(MediaStreamTrack):
@@ -1379,11 +1544,18 @@ async def handle_offer(request: web.Request) -> web.Response:
             _prefer_h264_codec(pc)
 
             answer = await pc.createAnswer()
+            if session.h264_passthrough and not _sdp_negotiated_h264(answer.sdp):
+                log.warning("Peer did not negotiate H.264; falling back to decode+reencode")
+                session.set_h264_passthrough(False)
+            max_bps = max(
+                quality_cfg["webrtc_max_bps"],
+                session.effective_chiaki_bitrate_kbps * 1000 if session.h264_passthrough else 0,
+            )
             answer_sdp = _inject_sdp_video_bitrate(
                 answer.sdp,
                 quality_cfg["webrtc_min_bps"],
                 quality_cfg["webrtc_target_bps"],
-                quality_cfg["webrtc_max_bps"],
+                max_bps,
             )
             await pc.setLocalDescription(RTCSessionDescription(sdp=answer_sdp, type=answer.type))
             await wait_ice_gathering(pc)
