@@ -1009,6 +1009,215 @@ def translate_chiaki_stderr(line: str) -> dict | None:
     return None
 
 
+def _parse_telemetry_interval(raw: str | None = None) -> float:
+    """Parse TELEMETRY_LOG_INTERVAL (seconds); returns 0.0 when disabled."""
+    val = os.getenv("TELEMETRY_LOG_INTERVAL", "5.0") if raw is None else raw
+    s = str(val).strip().lower()
+    if not s:
+        return 5.0
+    if s in ("0", "off", "false", "no", "disabled"):
+        return 0.0
+    try:
+        parsed = float(s)
+    except ValueError:
+        return 5.0
+    if not math.isfinite(parsed):
+        return 5.0
+    return parsed if parsed > 0.0 else 0.0
+
+
+class VideoTelemetry:
+    """Lightweight per-session video pipeline timing and drop telemetry."""
+
+    DROP_REASONS = ("pre_idr", "preserve_idr", "queue_evict", "decode_err")
+
+    def __init__(self, interval_sec: float | None = None, *, clock=time.monotonic, logger=None) -> None:
+        self.interval_sec = (
+            _parse_telemetry_interval() if interval_sec is None else max(0.0, float(interval_sec))
+        )
+        self._clock = clock
+        self._logger = logger or log
+        self._window_start = self._clock()
+
+        self.total_received = 0
+        self.total_non_vcl = 0
+        self.total_dropped = 0
+        self.total_dropped_by_reason: dict[str, int] = {r: 0 for r in self.DROP_REASONS}
+        self.total_passthrough = 0
+        self.total_transcoded = 0
+        self.total_black = 0
+
+        self.max_delta_ms = 0.0
+        self.max_queue_ms = 0.0
+        self._reset_window(self._window_start)
+
+    def _reset_window(self, now: float) -> None:
+        self._window_start = now
+        self._win_received = 0
+        self._win_non_vcl = 0
+        self._win_dropped = 0
+        self._win_dropped_by_reason: dict[str, int] = {r: 0 for r in self.DROP_REASONS}
+        self._win_passthrough = 0
+        self._win_transcoded = 0
+        self._win_black = 0
+        self._win_delta_count = 0
+        self._win_delta_sum_ms = 0.0
+        self._win_delta_max_ms = 0.0
+        self._win_queue_count = 0
+        self._win_queue_sum_ms = 0.0
+        self._win_queue_max_ms = 0.0
+
+    def record_received(self, now: float | None = None) -> None:
+        self.total_received += 1
+        self._win_received += 1
+        self.maybe_log(now)
+
+    def record_non_vcl(self, now: float | None = None) -> None:
+        self.total_non_vcl += 1
+        self._win_non_vcl += 1
+        self.maybe_log(now)
+
+    def record_drop(self, reason: str, now: float | None = None) -> None:
+        self.total_dropped += 1
+        self._win_dropped += 1
+        if reason in self.total_dropped_by_reason:
+            self.total_dropped_by_reason[reason] += 1
+            self._win_dropped_by_reason[reason] += 1
+        self.maybe_log(now)
+
+    def record_output(
+        self,
+        *,
+        rx_ts: float | None,
+        enq_ts: float | None,
+        deq_ts: float | None,
+        ready_ts: float | None = None,
+        mode: str = "passthrough",
+    ) -> tuple[float | None, float | None]:
+        now = self._clock() if ready_ts is None else ready_ts
+        delta_ms = max(0.0, (now - rx_ts) * 1000.0) if rx_ts is not None else None
+        queue_ms = (
+            max(0.0, (deq_ts - enq_ts) * 1000.0)
+            if (enq_ts is not None and deq_ts is not None)
+            else None
+        )
+
+        if mode == "passthrough":
+            self.total_passthrough += 1
+            self._win_passthrough += 1
+        elif mode == "black":
+            self.total_black += 1
+            self._win_black += 1
+        else:
+            self.total_transcoded += 1
+            self._win_transcoded += 1
+
+        if delta_ms is not None:
+            self._win_delta_count += 1
+            self._win_delta_sum_ms += delta_ms
+            if delta_ms > self._win_delta_max_ms:
+                self._win_delta_max_ms = delta_ms
+            if delta_ms > self.max_delta_ms:
+                self.max_delta_ms = delta_ms
+
+        if queue_ms is not None:
+            self._win_queue_count += 1
+            self._win_queue_sum_ms += queue_ms
+            if queue_ms > self._win_queue_max_ms:
+                self._win_queue_max_ms = queue_ms
+            if queue_ms > self.max_queue_ms:
+                self.max_queue_ms = queue_ms
+
+        self.maybe_log(now)
+        return delta_ms, queue_ms
+
+    def snapshot(self, *, reset_window: bool = False, now: float | None = None) -> dict:
+        ts = self._clock() if now is None else now
+        elapsed = max(0.0, ts - self._window_start)
+        avg_delta = (
+            self._win_delta_sum_ms / self._win_delta_count
+            if self._win_delta_count > 0
+            else 0.0
+        )
+        avg_queue = (
+            self._win_queue_sum_ms / self._win_queue_count
+            if self._win_queue_count > 0
+            else 0.0
+        )
+        snap = {
+            "elapsed_sec": elapsed,
+            "received": self._win_received,
+            "non_vcl": self._win_non_vcl,
+            "dropped": self._win_dropped,
+            "dropped_by_reason": dict(self._win_dropped_by_reason),
+            "passthrough": self._win_passthrough,
+            "transcoded": self._win_transcoded,
+            "black": self._win_black,
+            "delta_samples": self._win_delta_count,
+            "delta_avg_ms": avg_delta,
+            "delta_max_ms": self._win_delta_max_ms,
+            "queue_samples": self._win_queue_count,
+            "queue_avg_ms": avg_queue,
+            "queue_max_ms": self._win_queue_max_ms,
+            "total_received": self.total_received,
+            "total_non_vcl": self.total_non_vcl,
+            "total_dropped": self.total_dropped,
+            "total_dropped_by_reason": dict(self.total_dropped_by_reason),
+            "total_passthrough": self.total_passthrough,
+            "total_transcoded": self.total_transcoded,
+            "total_black": self.total_black,
+            "total_max_delta_ms": self.max_delta_ms,
+            "total_max_queue_ms": self.max_queue_ms,
+        }
+        if reset_window:
+            self._reset_window(ts)
+        return snap
+
+    def maybe_log(self, now: float | None = None, *, force: bool = False) -> bool:
+        if self.interval_sec <= 0.0:
+            return False
+        ts = self._clock() if now is None else now
+        if not force and (ts - self._window_start) < self.interval_sec:
+            return False
+        has_activity = (
+            self._win_received
+            or self._win_dropped
+            or self._win_passthrough
+            or self._win_transcoded
+            or self._win_black
+        )
+        if not has_activity:
+            self._window_start = ts
+            return False
+        snap = self.snapshot(reset_window=True, now=ts)
+        reasons = snap["dropped_by_reason"]
+        self._logger.info(
+            "video_telemetry interval=%.2fs rx=%d dropped=%d (pre_idr=%d preserve_idr=%d queue_evict=%d decode_err=%d) "
+            "out_passthrough=%d out_transcoded=%d out_black=%d "
+            "delta_ms(avg=%.2f max=%.2f) queue_ms(avg=%.2f max=%.2f) "
+            "totals(rx=%d dropped=%d passthrough=%d transcoded=%d)",
+            snap["elapsed_sec"],
+            snap["received"],
+            snap["dropped"],
+            reasons["pre_idr"],
+            reasons["preserve_idr"],
+            reasons["queue_evict"],
+            reasons["decode_err"],
+            snap["passthrough"],
+            snap["transcoded"],
+            snap["black"],
+            snap["delta_avg_ms"],
+            snap["delta_max_ms"],
+            snap["queue_avg_ms"],
+            snap["queue_max_ms"],
+            snap["total_received"],
+            snap["total_dropped"],
+            snap["total_passthrough"],
+            snap["total_transcoded"],
+        )
+        return True
+
+
 class ChiakiSession:
     """Manages chiaki-bridge (libchiaki) subprocess, A/V decoding/passthrough, status events, and gamepad input."""
 
@@ -1053,7 +1262,9 @@ class ChiakiSession:
 
         self.video_queue: asyncio.Queue[VideoFrame | Packet] = asyncio.Queue(maxsize=1)
         self.audio_queue: asyncio.Queue[AudioFrame] = asyncio.Queue(maxsize=4)
-        self.clock_start = time.monotonic()
+        self._clock = time.monotonic
+        self.clock_start = self._clock()
+        self.telemetry = VideoTelemetry(clock=self._clock)
 
         self._tasks: list[asyncio.Task] = []
         self._startup_timeout_task: asyncio.Task | None = None
@@ -1069,6 +1280,9 @@ class ChiakiSession:
         self._cached_pps: bytes | None = None
         self._emitted_first_au = False
         self._queued_is_keyframe = False
+        self._queued_rx_ts: float | None = None
+        self._queued_enq_ts: float | None = None
+        self._last_au_skip_reason: str | None = None
         self._last_idr_req_ts = 0.0
 
         self._video_decoder = None
@@ -1108,6 +1322,8 @@ class ChiakiSession:
             except asyncio.QueueEmpty:
                 break
         self._queued_is_keyframe = False
+        self._queued_rx_ts = None
+        self._queued_enq_ts = None
 
     def set_h264_passthrough(self, enabled: bool) -> None:
         want = bool(enabled) and _is_h264_passthrough_enabled(self.chiaki_codec)
@@ -1375,10 +1591,11 @@ class ChiakiSession:
                 payload = await self.proc.stdout.readexactly(length) if length else b""
 
                 if pkt_type == "V":
+                    rx_ts = self._clock()
                     if self.h264_passthrough:
-                        self._passthrough_video(payload)
+                        self._passthrough_video(payload, rx_ts=rx_ts)
                     else:
-                        self._decode_video(payload)
+                        self._decode_video(payload, rx_ts=rx_ts)
                     await asyncio.sleep(0)
                 elif pkt_type == "A":
                     self._decode_audio(payload)
@@ -1415,8 +1632,10 @@ class ChiakiSession:
                 pass
 
     def _prepare_h264_passthrough_au(self, payload: bytes) -> tuple[bytes | None, bool]:
+        self._last_au_skip_reason = None
         nalus = _split_annexb_nalus(payload)
         if not nalus:
+            self._last_au_skip_reason = "empty"
             return None, False
 
         has_sps = False
@@ -1439,10 +1658,12 @@ class ChiakiSession:
                 has_vcl = True
 
         if not has_vcl:
+            self._last_au_skip_reason = "non_vcl"
             return None, False
 
         # Never emit leading P/B frames before an IDR keyframe has arrived.
         if not self._emitted_first_au and not has_idr:
+            self._last_au_skip_reason = "pre_idr"
             return None, False
 
         au_bytes = payload
@@ -1465,30 +1686,50 @@ class ChiakiSession:
         self._emitted_first_au = True
         return au_bytes, has_idr
 
-    def _passthrough_video(self, payload: bytes) -> None:
+    def _passthrough_video(self, payload: bytes, *, rx_ts: float | None = None) -> None:
+        now = self._clock() if rx_ts is None else rx_ts
+        self.telemetry.record_received(now)
         au_bytes, is_keyframe = self._prepare_h264_passthrough_au(payload)
         if au_bytes is None:
+            if self._last_au_skip_reason == "pre_idr":
+                self.telemetry.record_drop("pre_idr", now)
+            elif self._last_au_skip_reason == "non_vcl":
+                self.telemetry.record_non_vcl(now)
             return
         if self.video_queue.full() and self._queued_is_keyframe and not is_keyframe:
             # Preserve an unconsumed IDR keyframe rather than dropping it for a P-frame.
+            self.telemetry.record_drop("preserve_idr", now)
             self.request_keyframe()
             return
         was_keyframe = self._queued_is_keyframe
+        enq_ts = self._clock()
         evicted = _push_latest(self.video_queue, Packet(au_bytes))
-        if evicted and not was_keyframe and not is_keyframe:
-            self.request_keyframe()
+        if evicted:
+            self.telemetry.record_drop("queue_evict", enq_ts)
+            if not was_keyframe and not is_keyframe:
+                self.request_keyframe()
         self._queued_is_keyframe = is_keyframe
+        self._queued_rx_ts = now
+        self._queued_enq_ts = enq_ts
         self._mark_stream_ready()
 
-    def _decode_video(self, payload: bytes) -> None:
+    def _decode_video(self, payload: bytes, *, rx_ts: float | None = None) -> None:
+        now = self._clock() if rx_ts is None else rx_ts
+        self.telemetry.record_received(now)
         self._ensure_video_decoder()
         assert self._video_decoder is not None
         try:
             for frame in self._video_decoder.decode(Packet(payload)):
-                _push_latest(self.video_queue, frame)
+                enq_ts = self._clock()
+                evicted = _push_latest(self.video_queue, frame)
+                if evicted:
+                    self.telemetry.record_drop("queue_evict", enq_ts)
                 self._queued_is_keyframe = False
+                self._queued_rx_ts = now
+                self._queued_enq_ts = enq_ts
                 self._mark_stream_ready()
         except Exception as exc:
+            self.telemetry.record_drop("decode_err", self._clock())
             log.debug("video decode skipped frame: %s", exc)
 
     def _decode_audio(self, payload: bytes) -> None:
@@ -1538,6 +1779,7 @@ class ChiakiSession:
 
     async def stop(self) -> None:
         self._stopping = True
+        self.telemetry.maybe_log(force=True)
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -1599,7 +1841,7 @@ class BridgeVideoTrack(MediaStreamTrack):
         return frame
 
     def _next_pts(self) -> int:
-        now = time.monotonic()
+        now = self.session._clock()
         pts = int((now - self._start) * 90000)
         if pts <= self._pts:
             pts = self._pts + 1
@@ -1607,12 +1849,21 @@ class BridgeVideoTrack(MediaStreamTrack):
         return pts
 
     async def recv(self) -> VideoFrame | Packet:
+        is_black_frame = False
+        deq_ts: float | None = None
+        rx_ts: float | None = None
+        enq_ts: float | None = None
         while True:
             if self.readyState != "live" or self.session._stopping or self.session._stream_failed:
                 raise MediaStreamError
             try:
                 item = await asyncio.wait_for(self.session.video_queue.get(), timeout=0.25)
+                deq_ts = self.session._clock()
+                rx_ts = self.session._queued_rx_ts
+                enq_ts = self.session._queued_enq_ts
                 self.session._queued_is_keyframe = False
+                self.session._queued_rx_ts = None
+                self.session._queued_enq_ts = None
                 break
             except asyncio.TimeoutError:
                 if self.readyState != "live" or self.session._stopping or self.session._stream_failed:
@@ -1620,6 +1871,7 @@ class BridgeVideoTrack(MediaStreamTrack):
                 if self.session.h264_passthrough:
                     continue
                 item = self._make_black_frame()
+                is_black_frame = True
                 break
 
         pts = self._next_pts()
@@ -1637,12 +1889,34 @@ class BridgeVideoTrack(MediaStreamTrack):
                 pkt.pts = pts
                 pkt.dts = pts
                 pkt.time_base = self._time_base
+                ready_ts = self.session._clock()
+                self.session.telemetry.record_output(
+                    rx_ts=rx_ts,
+                    enq_ts=enq_ts,
+                    deq_ts=deq_ts,
+                    ready_ts=ready_ts,
+                    mode="black" if is_black_frame else "transcoded",
+                )
                 return pkt
 
         item.pts = pts
         if isinstance(item, Packet):
             item.dts = pts
         item.time_base = self._time_base
+        ready_ts = self.session._clock()
+        if is_black_frame:
+            mode = "black"
+        elif isinstance(item, Packet) and self.session.h264_passthrough:
+            mode = "passthrough"
+        else:
+            mode = "transcoded"
+        self.session.telemetry.record_output(
+            rx_ts=rx_ts,
+            enq_ts=enq_ts,
+            deq_ts=deq_ts,
+            ready_ts=ready_ts,
+            mode=mode,
+        )
         return item
 
 

@@ -743,6 +743,139 @@ class ServerSecurityTests(unittest.TestCase):
         self.assertIn(("GET", "/config.js"), routes)
         self.assertIn(("GET", "/styles.css"), routes)
 
+    def test_video_telemetry_interval_parsing(self) -> None:
+        self.assertEqual(server._parse_telemetry_interval(None), 5.0)
+        self.assertEqual(server._parse_telemetry_interval(""), 5.0)
+        self.assertEqual(server._parse_telemetry_interval("2.5"), 2.5)
+        self.assertEqual(server._parse_telemetry_interval("0"), 0.0)
+        self.assertEqual(server._parse_telemetry_interval("-1"), 0.0)
+        self.assertEqual(server._parse_telemetry_interval("off"), 0.0)
+        self.assertEqual(server._parse_telemetry_interval("invalid"), 5.0)
+        self.assertEqual(server._parse_telemetry_interval("nan"), 5.0)
+
+    def test_video_telemetry_timing_drops_and_periodic_logging(self) -> None:
+        orig_h264_mod = server._aiortc_h264
+        server._aiortc_h264 = types.SimpleNamespace(
+            H264Encoder=types.SimpleNamespace(pack=lambda _pkt: ([], 0)),
+        )
+        os.environ["CHIAKI_CODEC"] = "h264"
+        os.environ["H264_PASSTHROUGH"] = "1"
+        os.environ["TELEMETRY_LOG_INTERVAL"] = "1.0"
+        try:
+            now_val = [100.0]
+
+            def fake_clock() -> float:
+                return now_val[0]
+
+            logged: list[str] = []
+
+            class FakeLogger:
+                def info(self, msg: str, *args) -> None:
+                    logged.append(msg % args if args else msg)
+
+            session = server.ChiakiSession(quality="balanced")
+            session._clock = fake_clock
+            session.clock_start = fake_clock()
+            session.telemetry = server.VideoTelemetry(clock=fake_clock, logger=FakeLogger())
+
+            sps = b"\x00\x00\x00\x01\x67\x42\xe0\x1f\xaa"
+            pps = b"\x00\x00\x00\x01\x68\xce\x38\x80"
+            idr = b"\x00\x00\x00\x01\x65\x88\x84\x21"
+            p_frame = b"\x00\x00\x00\x01\x41\x9a\x22\x10"
+
+            # 1) Leading P-frame dropped before first IDR
+            session._passthrough_video(p_frame, rx_ts=100.000)
+            # 2) Standalone SPS+PPS non-VCL config packet (not a frame drop)
+            session._passthrough_video(sps + pps, rx_ts=100.005)
+            # 3) IDR arrives at 100.010, P-frame arrives while IDR is queued (dropped preserve_idr)
+            now_val[0] = 100.010
+            session._passthrough_video(idr, rx_ts=100.010)
+            now_val[0] = 100.015
+            session._passthrough_video(p_frame, rx_ts=100.015)
+
+            async def _run_recv() -> None:
+                track = server.BridgeVideoTrack(session, width=1280, height=720, fps=60)
+                # Dequeue IDR at 100.030 -> queue_ms=20ms, delta_ms=20ms
+                now_val[0] = 100.030
+                await track.recv()
+
+                # Push two P-frames before recv() -> first evicted (queue_evict=1)
+                now_val[0] = 100.040
+                session._passthrough_video(p_frame, rx_ts=100.040)
+                now_val[0] = 100.056
+                session._passthrough_video(p_frame, rx_ts=100.056)
+
+                # Dequeue second P-frame at 100.066 -> queue_ms=10ms, delta_ms=10ms
+                now_val[0] = 100.066
+                await track.recv()
+
+            asyncio.run(_run_recv())
+
+            snap_before_log = session.telemetry.snapshot()
+            self.assertEqual(snap_before_log["received"], 6)
+            self.assertEqual(snap_before_log["non_vcl"], 1)
+            self.assertEqual(snap_before_log["dropped"], 3)
+            self.assertEqual(
+                snap_before_log["dropped_by_reason"],
+                {"pre_idr": 1, "preserve_idr": 1, "queue_evict": 1, "decode_err": 0},
+            )
+            self.assertEqual(snap_before_log["passthrough"], 2)
+            self.assertAlmostEqual(snap_before_log["delta_avg_ms"], 15.0, places=3)
+            self.assertAlmostEqual(snap_before_log["delta_max_ms"], 20.0, places=3)
+            self.assertAlmostEqual(snap_before_log["queue_avg_ms"], 15.0, places=3)
+            self.assertAlmostEqual(snap_before_log["queue_max_ms"], 20.0, places=3)
+            self.assertEqual(len(logged), 0)
+
+            # Advance past TELEMETRY_LOG_INTERVAL=1.0 -> triggers periodic log and resets window
+            now_val[0] = 101.050
+            session._passthrough_video(p_frame, rx_ts=101.050)
+            self.assertEqual(len(logged), 1)
+            self.assertIn("video_telemetry", logged[0])
+            self.assertIn("delta_ms(avg=15.00 max=20.00)", logged[0])
+            self.assertIn("queue_ms(avg=15.00 max=20.00)", logged[0])
+            self.assertIn("dropped=3 (pre_idr=1 preserve_idr=1 queue_evict=1 decode_err=0)", logged[0])
+            self.assertIn("out_passthrough=2", logged[0])
+
+            # Window was reset, totals preserved
+            after_log = session.telemetry.snapshot()
+            self.assertEqual(after_log["received"], 0)
+            self.assertEqual(after_log["total_received"], 7)
+            self.assertEqual(after_log["total_dropped"], 3)
+            self.assertEqual(after_log["total_passthrough"], 2)
+
+            # When TELEMETRY_LOG_INTERVAL=0, periodic and forced logs are suppressed
+            os.environ["TELEMETRY_LOG_INTERVAL"] = "0"
+            quiet = server.VideoTelemetry(clock=fake_clock, logger=FakeLogger())
+            quiet.record_received(102.0)
+            self.assertFalse(quiet.maybe_log(120.0, force=True))
+            self.assertEqual(len(logged), 1)
+        finally:
+            server._aiortc_h264 = orig_h264_mod
+
+    def test_video_telemetry_decode_error_and_eviction(self) -> None:
+        os.environ["CHIAKI_CODEC"] = "h265"
+        os.environ["TELEMETRY_LOG_INTERVAL"] = "0"
+        session = server.ChiakiSession(quality="balanced")
+
+        def broken_decode(_pkt):
+            raise RuntimeError("bad bitstream")
+
+        session._video_decoder = types.SimpleNamespace(decode=broken_decode)
+        session._decode_video(b"\x00\x00\x01\x02", rx_ts=1.0)
+        snap = session.telemetry.snapshot()
+        self.assertEqual(snap["total_received"], 1)
+        self.assertEqual(snap["total_dropped"], 1)
+        self.assertEqual(snap["total_dropped_by_reason"]["decode_err"], 1)
+
+        # Successful decode followed by queue eviction
+        session._video_decoder = types.SimpleNamespace(decode=lambda _p: [server.VideoFrame(320, 180)])
+        session._decode_video(b"frame1", rx_ts=1.1)
+        session._decode_video(b"frame2", rx_ts=1.2)
+        snap2 = session.telemetry.snapshot()
+        self.assertEqual(snap2["total_received"], 3)
+        self.assertEqual(snap2["total_dropped"], 2)
+        self.assertEqual(snap2["total_dropped_by_reason"]["queue_evict"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
