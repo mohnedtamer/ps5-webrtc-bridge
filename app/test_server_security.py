@@ -417,7 +417,7 @@ class ServerSecurityTests(unittest.TestCase):
                 self.assertTrue(active.session.allow_ps_button)
                 self.assertFalse(active.session.auto_open_game)
                 self.assertEqual(active.session.quality_name, "high")
-                self.assertEqual(active.session.quality_cfg["chiaki_bitrate_kbps"], 15000)
+                self.assertEqual(active.session.quality_cfg["chiaki_bitrate_kbps"], 12000)
                 await active.close("test cleanup")
             finally:
                 server.resolve_console_psn_credentials = orig_resolve

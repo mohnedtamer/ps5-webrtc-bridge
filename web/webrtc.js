@@ -267,12 +267,32 @@
     if (statsBadge) statsBadge.hidden = true;
   }
 
+  function applyLowLatencyReceiverHint(receiver) {
+    if (!receiver) return;
+    try {
+      if ("playoutDelayHint" in receiver) {
+        receiver.playoutDelayHint = 0;
+      }
+    } catch (_) {}
+    try {
+      if ("jitterBufferTarget" in receiver) {
+        receiver.jitterBufferTarget = 0;
+      }
+    } catch (_) {}
+  }
+
+  function applyLowLatencyReceiverHints(peerConn) {
+    if (!peerConn || typeof peerConn.getReceivers !== "function") return;
+    peerConn.getReceivers().forEach(applyLowLatencyReceiverHint);
+  }
+
   function startStatsLoop() {
     if (!showDiagStats || !statsBadge || !pc) return;
     stopStatsLoop();
     statsBadge.hidden = false;
     statsTimer = setInterval(async () => {
       if (!pc || pc.connectionState !== "connected") return;
+      applyLowLatencyReceiverHints(pc);
       try {
         const stats = await pc.getStats();
         let rttMs = null;
@@ -348,8 +368,10 @@
       const iceServers = await fetchIceServers();
       pc = new RTCPeerConnection({ iceServers });
 
-      pc.addTransceiver("video", { direction: "recvonly" });
-      pc.addTransceiver("audio", { direction: "recvonly" });
+      const videoTransceiver = pc.addTransceiver("video", { direction: "recvonly" });
+      const audioTransceiver = pc.addTransceiver("audio", { direction: "recvonly" });
+      applyLowLatencyReceiverHint(videoTransceiver && videoTransceiver.receiver);
+      applyLowLatencyReceiverHint(audioTransceiver && audioTransceiver.receiver);
 
       const statusDc = pc.createDataChannel("status", { ordered: true });
       statusDc.onmessage = (evt) => {
@@ -385,14 +407,8 @@
       if (window.PX_GAMEPAD) window.PX_GAMEPAD.setDataChannel(dc);
 
       pc.ontrack = async (event) => {
-        if (event.receiver) {
-          if ("playoutDelayHint" in event.receiver) {
-            event.receiver.playoutDelayHint = 0;
-          }
-          if ("jitterBufferTarget" in event.receiver) {
-            event.receiver.jitterBufferTarget = 0;
-          }
-        }
+        applyLowLatencyReceiverHint(event.receiver);
+        applyLowLatencyReceiverHints(pc);
         if (!video.srcObject) {
           video.srcObject = event.streams[0] || new MediaStream([event.track]);
         } else if (!event.streams[0]) {
@@ -414,6 +430,7 @@
         if (!pc) return;
         const s = pc.connectionState;
         if (s === "connected") {
+          applyLowLatencyReceiverHints(pc);
           if (streamReady) {
             setState("connected", "متصل");
             revealHud();
@@ -445,6 +462,7 @@
         throw new Error("بيانات SDP غير مكتملة من السيرفر");
       }
       await pc.setRemoteDescription(new RTCSessionDescription(answer));
+      applyLowLatencyReceiverHints(pc);
     } catch (err) {
       showError(err && err.message ? err.message : "تعذر الاتصال");
       disconnect();

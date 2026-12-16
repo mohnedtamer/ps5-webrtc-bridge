@@ -35,9 +35,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("px-bridge")
 
 if _aiortc_h264 is not None:
-    _aiortc_h264.MIN_BITRATE = 4_000_000
-    _aiortc_h264.DEFAULT_BITRATE = 5_000_000
-    _aiortc_h264.MAX_BITRATE = 6_000_000
+    _aiortc_h264.MIN_BITRATE = 2_500_000
+    _aiortc_h264.DEFAULT_BITRATE = 3_800_000
+    _aiortc_h264.MAX_BITRATE = 4_500_000
 
 DEFAULT_CORS_ORIGINS = {"https://pxraid.com"}
 
@@ -72,30 +72,30 @@ QUALITY_PRESETS: dict[str, dict] = {
         "width": 1280,
         "height": 720,
         "fps": 60,
-        "chiaki_bitrate_kbps": 10000,
-        "webrtc_min_bps": 4_000_000,
-        "webrtc_target_bps": 5_000_000,
-        "webrtc_max_bps": 6_000_000,
+        "chiaki_bitrate_kbps": 8000,
+        "webrtc_min_bps": 2_500_000,
+        "webrtc_target_bps": 3_800_000,
+        "webrtc_max_bps": 4_500_000,
     },
     "high": {
         "resolution": "1080p",
         "width": 1920,
         "height": 1080,
         "fps": 60,
-        "chiaki_bitrate_kbps": 15000,
-        "webrtc_min_bps": 6_000_000,
-        "webrtc_target_bps": 7_000_000,
-        "webrtc_max_bps": 8_000_000,
+        "chiaki_bitrate_kbps": 12000,
+        "webrtc_min_bps": 3_500_000,
+        "webrtc_target_bps": 5_000_000,
+        "webrtc_max_bps": 6_000_000,
     },
     "saver": {
         "resolution": "720p",
         "width": 1280,
         "height": 720,
         "fps": 30,
-        "chiaki_bitrate_kbps": 6000,
-        "webrtc_min_bps": 2_500_000,
-        "webrtc_target_bps": 3_200_000,
-        "webrtc_max_bps": 4_000_000,
+        "chiaki_bitrate_kbps": 5000,
+        "webrtc_min_bps": 1_500_000,
+        "webrtc_target_bps": 2_200_000,
+        "webrtc_max_bps": 2_800_000,
     },
 }
 
@@ -113,13 +113,19 @@ def _configure_low_latency_h264_encoder() -> None:
             return orig_create(codec_name, width, height, bitrate)
         try:
             fps = max(1, int(getattr(_aiortc_h264, "MAX_FRAME_RATE", 60)))
+            target_kbps = max(300, int(bitrate // 1000))
+            max_cap_kbps = max(target_kbps, int(getattr(_aiortc_h264, "MAX_BITRATE", bitrate) // 1000))
+            vbv_maxrate_kbps = min(max_cap_kbps, max(target_kbps, int(target_kbps * 1.1)))
+            vbv_bufsize_kbps = max(200, int(vbv_maxrate_kbps * 0.35))
+
             codec = CodecContext.create(codec_name, "w")
             codec.width = width
             codec.height = height
             codec.bit_rate = bitrate
+            codec.bit_rate_tolerance = max(100_000, int(bitrate // 4))
             codec.pix_fmt = "yuv420p"
             codec.framerate = fractions.Fraction(fps, 1)
-            codec.time_base = fractions.Fraction(1, fps)
+            codec.time_base = fractions.Fraction(1, 90000)
             codec.max_b_frames = 0
             codec.gop_size = fps * 2
             codec.thread_type = "SLICE"
@@ -128,7 +134,10 @@ def _configure_low_latency_h264_encoder() -> None:
                 "level": "42" if (width >= 1920 or fps > 30) else "31",
                 "preset": os.getenv("WEBRTC_X264_PRESET", "ultrafast"),
                 "tune": "zerolatency",
-                "x264-params": "rc-lookahead=0:sync-lookahead=0:bframes=0:sliced-threads=1",
+                "x264-params": (
+                    f"rc-lookahead=0:sync-lookahead=0:bframes=0:sliced-threads=1:"
+                    f"vbv-maxrate={vbv_maxrate_kbps}:vbv-bufsize={vbv_bufsize_kbps}:scenecut=0"
+                ),
             }
             codec.open()
             return codec, False
@@ -720,7 +729,11 @@ class ChiakiSession:
         self._video_decoder = CodecContext.create(decoder_name, "r")
         try:
             self._video_decoder.thread_type = "SLICE"
-            self._video_decoder.flags = "low_delay"
+        except Exception:
+            pass
+        try:
+            # AV_CODEC_FLAG_LOW_DELAY = 0x00080000
+            self._video_decoder.flags = int(getattr(self._video_decoder, "flags", 0)) | 0x00080000
         except Exception:
             pass
         self._audio_decoder = CodecContext.create("opus", "r")
@@ -909,6 +922,8 @@ class ChiakiSession:
 
                 if pkt_type == "V":
                     self._decode_video(payload)
+                    # Yield so BridgeVideoTrack.recv() / RTP sender can consume the latest frame immediately.
+                    await asyncio.sleep(0)
                 elif pkt_type == "A":
                     self._decode_audio(payload)
                 elif pkt_type == "H" and len(payload) >= 10:
@@ -1031,23 +1046,24 @@ class BridgeVideoTrack(MediaStreamTrack):
             plane.update(fill_byte * plane.buffer_size)
         return frame
 
+    def _next_pts(self) -> int:
+        now = time.monotonic()
+        if self._start is None:
+            self._start = now
+        pts = int((now - self._start) * 90000)
+        if pts <= self._pts:
+            pts = self._pts + 1
+        self._pts = pts
+        return pts
+
     async def recv(self) -> VideoFrame:
         try:
             frame = await asyncio.wait_for(self.session.video_queue.get(), timeout=0.5)
-            if self._start is None:
-                self._start = time.monotonic()
-            self._pts = int((time.monotonic() - self._start) * 90000)
-            frame.pts = self._pts
-            frame.time_base = self._time_base
-            return frame
         except asyncio.TimeoutError:
-            if self._start is None:
-                self._start = time.monotonic()
-            self._pts += int(90000 / self.fps)
             frame = self._make_black_frame()
-            frame.pts = self._pts
-            frame.time_base = self._time_base
-            return frame
+        frame.pts = self._next_pts()
+        frame.time_base = self._time_base
+        return frame
 
 
 class BridgeAudioTrack(MediaStreamTrack):
