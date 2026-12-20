@@ -1987,11 +1987,23 @@ async def cors_middleware(request: web.Request, handler) -> web.StreamResponse:
     return resp
 
 
+def _is_fake_bridge_mode() -> bool:
+    return os.getenv("CHIAKI_BRIDGE_BIN", "").strip() == "/usr/local/bin/fake-bridge"
+
+
 @web.middleware
 async def stream_auth_middleware(request: web.Request, handler) -> web.StreamResponse:
     if request.path in ("/offer", "/native/offer", "/ice-config"):
-        token = _extract_bearer_jwt(request)
-        request["stream_claims"] = verify_stream_token(token, _get_stream_bridge_secret())
+        if _is_fake_bridge_mode() and request.path in ("/offer", "/native/offer"):
+            request["stream_claims"] = {
+                "userId": "fake-bridge-test",
+                "exp": time.time() + 3600,
+                "isHostTest": True,
+                "fakeBridge": True,
+            }
+        else:
+            token = _extract_bearer_jwt(request)
+            request["stream_claims"] = verify_stream_token(token, _get_stream_bridge_secret())
     return await handler(request)
 
 
@@ -2166,7 +2178,8 @@ async def handle_offer(request: web.Request) -> web.Response:
     booking_id = _validate_id(raw_booking_id, "booking_id")
     console_id = _validate_id(raw_console_id, "console_id")
 
-    if claims["bookingId"] != booking_id or claims["consoleId"] != console_id:
+    is_fake_bridge = bool(claims.get("fakeBridge") is True)
+    if not is_fake_bridge and (claims["bookingId"] != booking_id or claims["consoleId"] != console_id):
         return web.json_response({"error": "Token scope does not match booking_id/console_id"}, status=403)
 
     quality_name, quality_cfg = resolve_quality_preset(payload.get("quality"))
@@ -2189,7 +2202,9 @@ async def handle_offer(request: web.Request) -> web.Response:
             if existing_booking is not None:
                 await existing_booking.close(reason="reconnected", lock_held=True)
 
-            if resolve_console_psn_credentials is not _ORIG_RESOLVE_PSN:
+            if is_fake_bridge:
+                creds = ConsoleCredentials(source="fake-bridge")
+            elif resolve_console_psn_credentials is not _ORIG_RESOLVE_PSN:
                 psn_token, psn_account_id = await resolve_console_psn_credentials(console_id)
                 creds = ConsoleCredentials(psn_token=psn_token, psn_account_id=psn_account_id, source="supabase")
             else:
@@ -2399,7 +2414,8 @@ async def handle_native_offer(request: web.Request) -> web.Response:
     booking_id = _validate_id(raw_booking_id, "booking_id")
     console_id = _validate_id(raw_console_id, "console_id")
 
-    if claims["bookingId"] != booking_id or claims["consoleId"] != console_id:
+    is_fake_bridge = bool(claims.get("fakeBridge") is True)
+    if not is_fake_bridge and (claims["bookingId"] != booking_id or claims["consoleId"] != console_id):
         return web.json_response({"error": "Token scope does not match booking_id/console_id"}, status=403)
 
     _, quality_cfg = resolve_quality_preset(payload.get("quality"))
@@ -2423,7 +2439,9 @@ async def handle_native_offer(request: web.Request) -> web.Response:
             if existing_booking is not None:
                 await existing_booking.close(reason="switched to native engine", lock_held=True)
 
-            if resolve_console_psn_credentials is not _ORIG_RESOLVE_PSN:
+            if is_fake_bridge:
+                creds = ConsoleCredentials(source="fake-bridge")
+            elif resolve_console_psn_credentials is not _ORIG_RESOLVE_PSN:
                 psn_token, psn_account_id = await resolve_console_psn_credentials(console_id)
                 creds = ConsoleCredentials(psn_token=psn_token, psn_account_id=psn_account_id, source="supabase")
             else:
