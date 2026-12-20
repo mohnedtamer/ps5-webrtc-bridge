@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PX Raid — مقارنة Python vs Go Native</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1115;
+      --panel: #171b22;
+      --border: #2a313d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --warn: #eab308;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .wrap { max-width: 1320px; margin: 0 auto; display: grid; gap: 14px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    h1 { margin: 0 0 10px; font-size: 1.15rem; }
+    h2 { margin: 0 0 8px; font-size: 0.98rem; display: flex; align-items: center; gap: 8px; }
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .field { display: grid; gap: 4px; }
+    .field label { color: var(--muted); font-size: 0.78rem; }
+    .field input, .field select {
+      background: #101319;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      direction: ltr;
+      font-size: 0.85rem;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: 0;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 0.9rem;
+      cursor: pointer;
+    }
+    button.secondary { background: #2d3544; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .grid2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 12px;
+    }
+    video {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #000;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      background: #2d3544;
+      direction: ltr;
+    }
+    .badge.ok { background: rgba(34, 197, 94, 0.2); color: var(--ok); }
+    .badge.warn { background: rgba(234, 179, 8, 0.2); color: var(--warn); }
+    .badge.err { background: rgba(239, 68, 68, 0.2); color: var(--err); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      direction: ltr;
+      font-size: 0.86rem;
+    }
+    th, td {
+      border-bottom: 1px solid var(--border);
+      padding: 8px 10px;
+      text-align: left;
+    }
+    th { color: var(--muted); font-weight: 600; }
+    td.val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .hint { color: var(--muted); font-size: 0.78rem; margin: 6px 0 0; }
+    pre {
+      margin: 0;
+      max-height: 150px;
+      overflow: auto;
+      background: #101319;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 0.75rem;
+      direction: ltr;
+      text-align: left;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>مقارنة مباشرة: Python (8080) مقابل Go Native (127.0.0.1:8081)</h1>
+      <div class="controls">
+        <div class="field">
+          <label>Python Offer URL</label>
+          <input id="pyUrl" value="/offer" />
+        </div>
+        <div class="field">
+          <label>Go Native Offer URL</label>
+          <input id="goUrl" value="/native/offer" />
+        </div>
+        <div class="field">
+          <label>Quality</label>
+          <select id="quality">
+            <option value="balanced" selected>balanced (720p60)</option>
+            <option value="high">high (1080p60)</option>
+            <option value="saver">saver (720p30)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Python Bearer Token (اختياري)</label>
+          <input id="pyToken" placeholder="JWT token for Python" />
+        </div>
+        <div class="field">
+          <label>Go Bearer Token (اختياري)</label>
+          <input id="goToken" placeholder="JWT token for /native/offer (أو فاضي لو نفس التوكن)" />
+        </div>
+        <div class="field">
+          <label>Python booking_id / console_id</label>
+          <input id="pyIds" value="compare-py:compare-py-console" />
+        </div>
+        <div class="field">
+          <label>Go booking_id / console_id</label>
+          <input id="goIds" value="compare-go:compare-go-console" />
+        </div>
+      </div>
+      <div class="row">
+        <button id="btnStart">بدء المقارنة (Start Compare)</button>
+        <button id="btnStop" class="secondary" disabled>إيقاف الكل (Stop)</button>
+      </div>
+      <p class="hint">
+        ملاحظة: لتشغيل الاثنين في نفس الوقت على <code>fake-bridge</code> بدون تصادم قفل الجهاز، استخدم معرفين مختلفين لكل محرك (الافتراضي جاهز).
+        يمكن أيضاً تمرير القيم عبر URL: <code>?py_token=...&amp;go_token=...&amp;py_ids=b1:c1&amp;go_ids=b2:c2</code>.
+      </p>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h2>
+          <span>Python (Stable)</span>
+          <span id="pyPc" class="badge">pc: idle</span>
+          <span id="pyIce" class="badge">ice: idle</span>
+        </h2>
+        <video id="pyVideo" autoplay playsinline muted controls></video>
+      </div>
+      <div class="card">
+        <h2>
+          <span>Go Native (Beta)</span>
+          <span id="goPc" class="badge">pc: idle</span>
+          <span id="goIce" class="badge">ice: idle</span>
+        </h2>
+        <video id="goVideo" autoplay playsinline muted controls></video>
+      </div>
+    </div>
+
+    <div class="card">
+      <table>
+        <thead>
+          <tr>
+            <th>Metric</th>
+            <th>Python (8080)</th>
+            <th>Go Native (8081)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Offer → STREAM_READY</td><td class="val" id="pyReady">-</td><td class="val" id="goReady">-</td></tr>
+          <tr><td>FPS</td><td class="val" id="pyFps">-</td><td class="val" id="goFps">-</td></tr>
+          <tr><td>Resolution</td><td class="val" id="pyRes">-</td><td class="val" id="goRes">-</td></tr>
+          <tr><td>Bitrate</td><td class="val" id="pyBitrate">-</td><td class="val" id="goBitrate">-</td></tr>
+          <tr><td>Jitter</td><td class="val" id="pyJitter">-</td><td class="val" id="goJitter">-</td></tr>
+          <tr><td>RTT</td><td class="val" id="pyRtt">-</td><td class="val" id="goRtt">-</td></tr>
+          <tr><td>Packets Lost</td><td class="val" id="pyLost">-</td><td class="val" id="goLost">-</td></tr>
+          <tr><td>Frames Rx / Dec / Drop</td><td class="val" id="pyFrames">-</td><td class="val" id="goFrames">-</td></tr>
+          <tr><td>ICE Pair</td><td class="val" id="pyPair">-</td><td class="val" id="goPair">-</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <pre id="log"></pre>
+    </div>
+  </div>
+
+  <script>
+    const el = (id) => document.getElementById(id);
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('py_token')) el('pyToken').value = params.get('py_token');
+    if (params.get('go_token')) el('goToken').value = params.get('go_token');
+    if (params.get('py_ids')) el('pyIds').value = params.get('py_ids');
+    if (params.get('go_ids')) el('goIds').value = params.get('go_ids');
+    if (params.get('py_url')) el('pyUrl').value = params.get('py_url');
+    if (params.get('go_url')) el('goUrl').value = params.get('go_url');
+
+    const logEl = el('log');
+    function log(msg) {
+      const ts = new Date().toISOString().slice(11, 23);
+      logEl.textContent += `[${ts}] ${msg}\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function stateClass(s) {
+      if (s === 'connected' || s === 'completed') return 'ok';
+      if (s === 'connecting' || s === 'checking' || s === 'new') return 'warn';
+      if (s === 'failed' || s === 'disconnected' || s === 'closed') return 'err';
+      return '';
+    }
+
+    function setBadge(id, text, cls) {
+      const b = el(id);
+      b.textContent = text;
+      b.className = 'badge' + (cls ? ' ' + cls : '');
+    }
+
+    function parseIds(raw, fallbackB, fallbackC) {
+      const parts = String(raw || '').split(':');
+      return {
+        booking_id: (parts[0] || fallbackB).trim(),
+        console_id: (parts[1] || fallbackC).trim(),
+      };
+    }
+
+    function qualityObj(preset) {
+      if (preset === 'high') {
+        return { resolution: '1080p', width: 1920, height: 1080, fps: 60, chiaki_bitrate_kbps: 12000, codec: 'h264' };
+      }
+      if (preset === 'saver') {
+        return { resolution: '720p', width: 1280, height: 720, fps: 30, chiaki_bitrate_kbps: 2500, codec: 'h264' };
+      }
+      return { resolution: '720p', width: 1280, height: 720, fps: 60, chiaki_bitrate_kbps: 8000, codec: 'h264' };
+    }
+
+    const sessions = {
+      py: { pc: null, timer: null, prevBytes: 0, prevTs: 0, offerTs: 0, ready: false },
+      go: { pc: null, timer: null, prevBytes: 0, prevTs: 0, offerTs: 0, ready: false },
+    };
+
+    function resetMetrics(prefix) {
+      ['Ready', 'Fps', 'Res', 'Bitrate', 'Jitter', 'Rtt', 'Lost', 'Frames', 'Pair'].forEach((k) => {
+        el(prefix + k).textContent = '-';
+      });
+    }
+
+    function stopOne(prefix) {
+      const s = sessions[prefix];
+      if (s.timer) {
+        clearInterval(s.timer);
+        s.timer = null;
+      }
+      if (s.pc) {
+        try { s.pc.close(); } catch (_) {}
+        s.pc = null;
+      }
+      s.prevBytes = 0;
+      s.prevTs = 0;
+      s.ready = false;
+      el(prefix + 'Video').srcObject = null;
+      setBadge(prefix + 'Pc', 'pc: closed', 'err');
+      setBadge(prefix + 'Ice', 'ice: closed', 'err');
+    }
+
+    async function pollStats(prefix) {
+      const s = sessions[prefix];
+      if (!s.pc) return;
+      try {
+        const stats = await s.pc.getStats();
+        let pair = null;
+        let inboundVideo = null;
+        const candidates = {};
+        stats.forEach((r) => {
+          if (r.type === 'local-candidate' || r.type === 'remote-candidate') candidates[r.id] = r;
+          if (r.type === 'candidate-pair' && (r.nominated || r.state === 'succeeded')) {
+            if (!pair || r.nominated) pair = r;
+          }
+          if (r.type === 'inbound-rtp' && r.kind === 'video') inboundVideo = r;
+        });
+
+        if (pair) {
+          el(prefix + 'Rtt').textContent = pair.currentRoundTripTime != null
+            ? (pair.currentRoundTripTime * 1000).toFixed(1) + ' ms'
+            : '-';
+          const lc = candidates[pair.localCandidateId];
+          const rc = candidates[pair.remoteCandidateId];
+          el(prefix + 'Pair').textContent = `${lc ? lc.candidateType : '?'} -> ${rc ? rc.candidateType : '?'}`;
+        }
+
+        if (inboundVideo) {
+          el(prefix + 'Fps').textContent = inboundVideo.framesPerSecond != null
+            ? inboundVideo.framesPerSecond.toFixed(1)
+            : '-';
+          el(prefix + 'Res').textContent = inboundVideo.frameWidth
+            ? `${inboundVideo.frameWidth}x${inboundVideo.frameHeight}`
+            : '-';
+          el(prefix + 'Jitter').textContent = inboundVideo.jitter != null
+            ? (inboundVideo.jitter * 1000).toFixed(2) + ' ms'
+            : '-';
+          el(prefix + 'Lost').textContent = inboundVideo.packetsLost != null ? inboundVideo.packetsLost : 0;
+          el(prefix + 'Frames').textContent = `${inboundVideo.framesReceived || 0} / ${inboundVideo.framesDecoded || 0} / ${inboundVideo.framesDropped || 0}`;
+
+          const bytes = inboundVideo.bytesReceived || 0;
+          const ts = inboundVideo.timestamp || 0;
+          if (s.prevTs > 0 && ts > s.prevTs) {
+            const kbps = ((bytes - s.prevBytes) * 8) / (ts - s.prevTs);
+            el(prefix + 'Bitrate').textContent = kbps.toFixed(0) + ' kbps';
+          }
+          s.prevBytes = bytes;
+          s.prevTs = ts;
+        }
+      } catch (err) {
+        log(`[${prefix}] stats error: ${err.message}`);
+      }
+    }
+
+    async function startOne(prefix, url, token, ids, preset) {
+      stopOne(prefix);
+      resetMetrics(prefix);
+      const s = sessions[prefix];
+      const videoEl = el(prefix + 'Video');
+
+      const pc = new RTCPeerConnection({
+        iceServers: [{ urls: ['stun:stun.l.google.com:19302'] }],
+      });
+      s.pc = pc;
+
+      pc.onconnectionstatechange = () => {
+        setBadge(prefix + 'Pc', 'pc: ' + pc.connectionState, stateClass(pc.connectionState));
+        log(`[${prefix}] pc=${pc.connectionState}`);
+      };
+      pc.oniceconnectionstatechange = () => {
+        setBadge(prefix + 'Ice', 'ice: ' + pc.iceConnectionState, stateClass(pc.iceConnectionState));
+      };
+      pc.ontrack = (ev) => {
+        let stream = videoEl.srcObject;
+        if (!(stream instanceof MediaStream)) {
+          stream = new MediaStream();
+          videoEl.srcObject = stream;
+        }
+        if (!stream.getTracks().some((t) => t.id === ev.track.id)) {
+          stream.addTrack(ev.track);
+        }
+        videoEl.play().catch(() => {});
+      };
+
+      const statusDC = pc.createDataChannel('status', { ordered: true });
+      statusDC.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'STREAM_READY' && !s.ready) {
+            s.ready = true;
+            const ms = Math.round(performance.now() - s.offerTs);
+            el(prefix + 'Ready').textContent = ms + ' ms';
+            log(`[${prefix}] STREAM_READY in ${ms} ms`);
+          } else if (msg.type === 'STREAM_FAILED') {
+            log(`[${prefix}] STREAM_FAILED: ${msg.message || msg.stage || ''}`);
+          }
+        } catch (_) {}
+      };
+      pc.createDataChannel('gamepad', { ordered: false, maxRetransmits: 0 });
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await new Promise((resolve) => {
+        if (pc.iceGatheringState === 'complete') return resolve();
+        const timer = setTimeout(resolve, 2000);
+        pc.onicegatheringstatechange = () => {
+          if (pc.iceGatheringState === 'complete') {
+            clearTimeout(timer);
+            resolve();
+          }
+        };
+      });
+
+      const headers = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const isDirectGo = prefix === 'go' && !url.includes('/native/offer');
+      const body = {
+        sdp: pc.localDescription.sdp,
+        type: 'offer',
+        booking_id: ids.booking_id,
+        console_id: ids.console_id,
+        quality: isDirectGo ? qualityObj(preset) : preset,
+        ice_servers: [{ urls: ['stun:stun.l.google.com:19302'] }],
+        credentials: {},
+      };
+
+      s.offerTs = performance.now();
+      log(`[${prefix}] POST ${url} (${ids.booking_id}/${ids.console_id})`);
+      const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      await pc.setRemoteDescription(new RTCSessionDescription(data));
+      s.timer = setInterval(() => pollStats(prefix), 1000);
+    }
+
+    el('btnStart').addEventListener('click', () => {
+      el('btnStart').disabled = true;
+      el('btnStop').disabled = false;
+      const preset = el('quality').value;
+      const pyToken = el('pyToken').value.trim();
+      const goToken = el('goToken').value.trim() || pyToken;
+      const pyIds = parseIds(el('pyIds').value, 'compare-py', 'compare-py-console');
+      const goIds = parseIds(el('goIds').value, 'compare-go', 'compare-go-console');
+      const pyUrl = el('pyUrl').value.trim() || '/offer';
+      const goUrl = el('goUrl').value.trim() || '/native/offer';
+
+      Promise.allSettled([
+        startOne('py', pyUrl, pyToken, pyIds, preset).catch((err) => log(`[py] error: ${err.message}`)),
+        startOne('go', goUrl, goToken, goIds, preset).catch((err) => log(`[go] error: ${err.message}`)),
+      ]);
+    });
+
+    el('btnStop').addEventListener('click', () => {
+      stopOne('py');
+      stopOne('go');
+      el('btnStart').disabled = false;
+      el('btnStop').disabled = true;
+    });
+  </script>
+</body>
+</html>

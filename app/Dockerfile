@@ -1,3 +1,8 @@
+FROM golang:1.22-bookworm AS fake-bridge-builder
+WORKDIR /src/fake-bridge
+COPY native-webrtc/cmd/fake-bridge/main.go ./main.go
+RUN go mod init fake-bridge && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/fake-bridge ./main.go
+
 FROM python:3.12-slim
 
 ARG CHIAKI_NG_COMMIT=43728af2e639fecb8a7af1cd68c29820a40de973
@@ -21,6 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libswscale-dev \
     libswresample-dev \
     zlib1g-dev \
+    ffmpeg \
     protobuf-compiler \
     libevent-dev \
     libcurl4-openssl-dev \
@@ -48,6 +54,7 @@ RUN git clone --recurse-submodules --shallow-submodules \
     && rm -rf /tmp/build-chiaki
 
 WORKDIR /app
+COPY --from=fake-bridge-builder /out/fake-bridge /usr/local/bin/fake-bridge
 COPY app/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY app/server.py /app/server.py

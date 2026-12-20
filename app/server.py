@@ -1448,10 +1448,12 @@ class ChiakiSession:
         return env
 
     async def start(self) -> None:
-        bridge_bin = shutil.which("chiaki-bridge")
+        configured_bin = os.getenv("CHIAKI_BRIDGE_BIN", "").strip()
+        bridge_bin = configured_bin or shutil.which("chiaki-bridge")
+        is_custom_bin = bool(configured_bin)
         has_psn = bool((self.psn_token or self.psn_refresh_token) and self.psn_account_id)
         has_local = bool(self.ps5_host and self.regist_key)
-        if not bridge_bin or (not has_psn and not has_local):
+        if not bridge_bin or (not is_custom_bin and not has_psn and not has_local):
             msg = (
                 "محرك chiaki-bridge غير مثبت على الخادم."
                 if not bridge_bin
@@ -2629,6 +2631,8 @@ def create_app() -> web.Application:
         static_routes = (
             ("/", "index.html", "text/html"),
             ("/index.html", "index.html", "text/html"),
+            ("/compare", "compare.html", "text/html"),
+            ("/compare.html", "compare.html", "text/html"),
             ("/styles.css", "styles.css", "text/css"),
             ("/config.js", "config.js", "application/javascript"),
             ("/gamepad.js", "gamepad.js", "application/javascript"),
