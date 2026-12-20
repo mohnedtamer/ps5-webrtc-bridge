@@ -10,3 +10,15 @@ services:
     mem_limit: 8g
     env_file:
       - .env
+
+  native-webrtc:
+    build:
+      context: .
+      dockerfile: native-webrtc/Dockerfile
+    container_name: ps5-native-webrtc
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      - NATIVE_WEBRTC_ADDR=127.0.0.1:8081

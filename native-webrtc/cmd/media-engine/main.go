@@ -79,7 +79,11 @@ func main() {
 
 	addr := os.Getenv("NATIVE_WEBRTC_ADDR")
 	if addr == "" {
-		addr = "127.0.0.1:8090"
+		if port := os.Getenv("PORT"); port != "" {
+			addr = "127.0.0.1:" + port
+		} else {
+			addr = "127.0.0.1:8081"
+		}
 	}
 	bridgeBin := os.Getenv("CHIAKI_BRIDGE_BIN")
 	if bridgeBin == "" {

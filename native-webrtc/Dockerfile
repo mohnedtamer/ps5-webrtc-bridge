@@ -76,7 +76,7 @@ COPY --from=go-builder /out/media-engine /usr/local/bin/media-engine
 RUN ldconfig && useradd --create-home --shell /usr/sbin/nologin appuser
 
 USER appuser
-EXPOSE 8090
+EXPOSE 8081
 
-ENV NATIVE_WEBRTC_ADDR=127.0.0.1:8090
+ENV NATIVE_WEBRTC_ADDR=127.0.0.1:8081
 CMD ["/usr/local/bin/media-engine"]
