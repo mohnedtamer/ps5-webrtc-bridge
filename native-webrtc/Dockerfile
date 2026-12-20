@@ -41,6 +41,7 @@ RUN git clone --recurse-submodules --shallow-submodules \
     https://github.com/chiaki-ng/chiaki-ng.git src \
     && git -C src checkout "${CHIAKI_NG_COMMIT}" \
     && git -C src submodule update --init --recursive --depth 1 \
+    && sed -i 's/frame->duration/frame->pkt_duration/g' src/lib/src/ffmpegdecoder.c \
     && printf '\nadd_executable(chiaki-bridge /tmp/build-chiaki/chiaki_bridge.c)\ntarget_link_libraries(chiaki-bridge chiaki-lib)\ninstall(TARGETS chiaki-bridge RUNTIME DESTINATION bin)\n' >> src/CMakeLists.txt \
     && cmake -S src -B out -G Ninja \
        -DCMAKE_BUILD_TYPE=Release \
