@@ -459,12 +459,10 @@ int main(void)
     if (use_psn) {
         if (!decode_bytes_b64_or_hex(psn_account_id, info.psn_account_id, sizeof(info.psn_account_id))) {
             fprintf(stderr, "[chiaki-bridge] invalid PSN_ACCOUNT_ID format\n");
-            chiaki_lib_fini();
             return 2;
         }
         info.holepunch_session = setup_psn_holepunch(psn_token, psn_device_name, psn_device_uid, &log);
         if (!info.holepunch_session) {
-            chiaki_lib_fini();
             return 1;
         }
     } else {
@@ -476,7 +474,6 @@ int main(void)
         if (morning_b64 && *morning_b64) {
             if (!decode_bytes_b64_or_hex(morning_b64, info.morning, sizeof(info.morning))) {
                 fprintf(stderr, "[chiaki-bridge] invalid PS5_MORNING format\n");
-                chiaki_lib_fini();
                 return 2;
             }
         }
@@ -491,7 +488,6 @@ int main(void)
     ChiakiErrorCode err = chiaki_session_init(&session, &info, &log);
     if (err != CHIAKI_ERR_SUCCESS) {
         fprintf(stderr, "[chiaki-bridge] chiaki_session_init failed: %s\n", chiaki_error_string(err));
-        chiaki_lib_fini();
         return 1;
     }
 
@@ -509,7 +505,6 @@ int main(void)
     if (err != CHIAKI_ERR_SUCCESS) {
         fprintf(stderr, "[chiaki-bridge] chiaki_session_start failed: %s\n", chiaki_error_string(err));
         chiaki_session_fini(&session);
-        chiaki_lib_fini();
         return 1;
     }
 
@@ -520,7 +515,6 @@ int main(void)
         chiaki_session_stop(&session);
         chiaki_session_join(&session);
         chiaki_session_fini(&session);
-        chiaki_lib_fini();
         return 1;
     }
 
@@ -528,6 +522,5 @@ int main(void)
     g_running = 0;
     pthread_join(stdin_thread, NULL);
     chiaki_session_fini(&session);
-    chiaki_lib_fini();
     return 0;
 }
