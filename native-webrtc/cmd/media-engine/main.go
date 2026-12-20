@@ -75,6 +75,8 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func main() {
+	nativewebrtc.CheckUDPBufferLimits()
+
 	addr := os.Getenv("NATIVE_WEBRTC_ADDR")
 	if addr == "" {
 		addr = "127.0.0.1:8090"

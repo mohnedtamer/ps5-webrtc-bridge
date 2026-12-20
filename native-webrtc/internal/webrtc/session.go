@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -185,6 +187,74 @@ type Session struct {
 	closed    atomic.Bool
 }
 
+const (
+	defaultUDPPortMin = 40200
+	defaultUDPPortMax = 40400
+	recommendedUDPBuf = 8388608 // 8 MB
+)
+
+// CheckUDPBufferLimits checks Linux UDP socket buffer limits and logs a warning if below recommendedUDPBuf.
+func CheckUDPBufferLimits() {
+	check := func(path, name string) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			log.Printf("[webrtc] warn: could not read %s: %v", path, err)
+			return
+		}
+		val, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil {
+			log.Printf("[webrtc] warn: invalid value in %s: %q", path, strings.TrimSpace(string(raw)))
+			return
+		}
+		if val < recommendedUDPBuf {
+			log.Printf("[webrtc] WARN: %s=%d is below recommended %d (run: sudo sysctl -w net.core.rmem_max=%d net.core.wmem_max=%d)",
+				name, val, recommendedUDPBuf, recommendedUDPBuf, recommendedUDPBuf)
+		} else {
+			log.Printf("[webrtc] ok: %s=%d", name, val)
+		}
+	}
+
+	check("/proc/sys/net/core/rmem_max", "net.core.rmem_max")
+	check("/proc/sys/net/core/wmem_max", "net.core.wmem_max")
+}
+
+func newWebRTCAPI() (*webrtc.API, error) {
+	se := webrtc.SettingEngine{}
+
+	minPort := parseEnvUint16("WEBRTC_UDP_PORT_MIN", defaultUDPPortMin)
+	maxPort := parseEnvUint16("WEBRTC_UDP_PORT_MAX", defaultUDPPortMax)
+	if err := se.SetEphemeralUDPPortRange(minPort, maxPort); err != nil {
+		return nil, fmt.Errorf("set udp port range %d-%d: %w", minPort, maxPort, err)
+	}
+
+	if publicIP := strings.TrimSpace(os.Getenv("WEBRTC_PUBLIC_IP")); publicIP != "" {
+		se.SetNAT1To1IPs([]string{publicIP}, webrtc.ICECandidateTypeHost)
+	}
+
+	m := &webrtc.MediaEngine{}
+	if err := m.RegisterDefaultCodecs(); err != nil {
+		return nil, fmt.Errorf("register default codecs: %w", err)
+	}
+
+	return webrtc.NewAPI(
+		webrtc.WithMediaEngine(m),
+		webrtc.WithSettingEngine(se),
+	), nil
+}
+
+func parseEnvUint16(key string, fallback uint16) uint16 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseUint(raw, 10, 16)
+	if err != nil || v == 0 {
+		log.Printf("[webrtc] warn: invalid %s=%q, using default %d", key, raw, fallback)
+		return fallback
+	}
+	return uint16(v)
+}
+
 func ParseTelemetryInterval() time.Duration {
 	raw := os.Getenv("TELEMETRY_LOG_INTERVAL")
 	if raw == "" {
@@ -212,7 +282,13 @@ func StartSession(parentCtx context.Context, bridgeBin string, req OfferRequest,
 		})
 	}
 
-	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{ICEServers: iceServers})
+	api, err := newWebRTCAPI()
+	if err != nil {
+		cancel()
+		return nil, OfferResponse{}, err
+	}
+
+	pc, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: iceServers})
 	if err != nil {
 		cancel()
 		return nil, OfferResponse{}, err
