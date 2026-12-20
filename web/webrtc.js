@@ -16,6 +16,7 @@
   const loadingBarWrap = document.getElementById("loadingBarWrap");
   const loadingBarFill = document.getElementById("loadingBarFill");
   const qualitySelect = document.getElementById("qualitySelect");
+  const engineSelect = document.getElementById("engineSelect");
   const sessionBtn = document.getElementById("sessionBtn");
   const muteBtn = document.getElementById("muteBtn");
   const autoplayAudioBtn = document.getElementById("autoplayAudioBtn");
@@ -74,6 +75,26 @@
   let selectedQuality = readSavedQuality();
   if (qualitySelect && ["balanced", "high", "saver"].includes(selectedQuality)) {
     qualitySelect.value = selectedQuality;
+  }
+
+  function readSavedEngine() {
+    try {
+      const saved = localStorage.getItem("pxraid_engine");
+      return saved === "native" ? "native" : "python";
+    } catch (_) {
+      return "python";
+    }
+  }
+
+  function saveEngine(engine) {
+    try {
+      localStorage.setItem("pxraid_engine", engine);
+    } catch (_) {}
+  }
+
+  let selectedEngine = readSavedEngine();
+  if (engineSelect) {
+    engineSelect.value = selectedEngine;
   }
 
   function parseBookingTime(raw) {
@@ -582,7 +603,8 @@
       await waitForIceGathering(peer);
       if (myGen !== connectGen) return;
 
-      const res = await fetch(`${apiBase}${offerPath}`, {
+      const activeOfferPath = selectedEngine === "native" ? "/native/offer" : offerPath;
+      const res = await fetch(`${apiBase}${activeOfferPath}`, {
         method: "POST",
         headers: authHeaders({ "Content-Type": "application/json" }),
         signal: connectAbort.signal,
@@ -665,6 +687,16 @@
     qualitySelect.addEventListener("change", () => {
       selectedQuality = qualitySelect.value || "balanced";
       saveQuality(selectedQuality);
+      if (pc || isConnecting) {
+        disconnect(false);
+        connect();
+      }
+    });
+  }
+  if (engineSelect) {
+    engineSelect.addEventListener("change", () => {
+      selectedEngine = engineSelect.value === "native" ? "native" : "python";
+      saveEngine(selectedEngine);
       if (pc || isConnecting) {
         disconnect(false);
         connect();

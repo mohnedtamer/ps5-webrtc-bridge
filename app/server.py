@@ -1987,7 +1987,7 @@ async def cors_middleware(request: web.Request, handler) -> web.StreamResponse:
 
 @web.middleware
 async def stream_auth_middleware(request: web.Request, handler) -> web.StreamResponse:
-    if request.path in ("/offer", "/ice-config"):
+    if request.path in ("/offer", "/native/offer", "/ice-config"):
         token = _extract_bearer_jwt(request)
         request["stream_claims"] = verify_stream_token(token, _get_stream_bridge_secret())
     return await handler(request)
@@ -2354,6 +2354,162 @@ async def handle_offer(request: web.Request) -> web.Response:
 _ORIG_RESOLVE_PSN = resolve_console_psn_credentials
 
 
+def _get_native_webrtc_url() -> str:
+    return os.getenv("NATIVE_WEBRTC_URL", "http://127.0.0.1:8081").rstrip("/")
+
+
+async def handle_native_health(request: web.Request) -> web.Response:
+    http, should_close = _get_http_session(getattr(request, "app", None))
+    url = f"{_get_native_webrtc_url()}/health"
+    try:
+        async with http.get(url, timeout=ClientTimeout(total=3)) as resp:
+            body = await resp.text()
+            return web.Response(
+                text=body,
+                status=resp.status,
+                content_type=resp.content_type or "application/json",
+            )
+    except Exception as exc:
+        log.warning("native-webrtc health check failed: %s", exc)
+        return web.json_response({"ok": False, "error": "native-webrtc unavailable"}, status=502)
+    finally:
+        if should_close:
+            await http.close()
+
+
+async def handle_native_offer(request: web.Request) -> web.Response:
+    claims = request["stream_claims"]
+    payload = await _read_json_dict(request)
+
+    sdp = payload.get("sdp")
+    sdp_type = payload.get("type")
+    if not isinstance(sdp, str) or sdp_type != "offer":
+        return web.json_response({"error": "Missing sdp or type='offer'"}, status=400)
+
+    is_host_test = bool(claims.get("isHostTest") is True)
+    raw_booking_id = str(payload.get("booking_id") or "").strip()
+    if is_host_test and not raw_booking_id:
+        raw_booking_id = str(claims["bookingId"])
+    raw_console_id = str(payload.get("console_id") or "").strip()
+    if not raw_booking_id or not raw_console_id:
+        return web.json_response({"error": "Missing booking_id or console_id"}, status=400)
+
+    booking_id = _validate_id(raw_booking_id, "booking_id")
+    console_id = _validate_id(raw_console_id, "console_id")
+
+    if claims["bookingId"] != booking_id or claims["consoleId"] != console_id:
+        return web.json_response({"error": "Token scope does not match booking_id/console_id"}, status=403)
+
+    _, quality_cfg = resolve_quality_preset(payload.get("quality"))
+    auto_open_default = os.getenv("AUTO_OPEN_GAME", "1").strip().lower() not in ("0", "false", "no")
+    auto_open_game = (
+        _parse_bool_flag(payload.get("auto_open_game"), auto_open_default)
+        and not is_host_test
+    )
+
+    token_exp = float(claims["exp"])
+    http, should_close = _get_http_session(getattr(request, "app", None))
+    url = f"{_get_native_webrtc_url()}/offer"
+
+    try:
+        async with CONSOLE_LOCKS[console_id]:
+            existing_console = ACTIVE_BY_CONSOLE.get(console_id)
+            if existing_console is not None and existing_console.booking_id != booking_id:
+                return web.json_response({"error": "Console already has an active session"}, status=409)
+
+            existing_booking = ACTIVE_BY_BOOKING.get(booking_id)
+            if existing_booking is not None:
+                await existing_booking.close(reason="switched to native engine", lock_held=True)
+
+            if resolve_console_psn_credentials is not _ORIG_RESOLVE_PSN:
+                psn_token, psn_account_id = await resolve_console_psn_credentials(console_id)
+                creds = ConsoleCredentials(psn_token=psn_token, psn_account_id=psn_account_id, source="supabase")
+            else:
+                creds = await resolve_console_credentials(console_id, http=http)
+
+            now = time.time()
+            if token_exp <= now or _is_booking_revoked(booking_id, now) or _is_console_revoked(console_id, now):
+                return web.json_response({"error": "Stream token expired or revoked"}, status=401)
+
+            ice_servers = build_ice_servers(token_exp=token_exp, user_id=claims["userId"])
+            native_payload = {
+                "sdp": sdp,
+                "type": sdp_type,
+                "booking_id": booking_id,
+                "console_id": console_id,
+                "exp": token_exp,
+                "allow_ps_button": is_host_test,
+                "auto_open_game": auto_open_game,
+                "ice_servers": ice_servers,
+                "quality": {
+                    "resolution": quality_cfg["resolution"],
+                    "width": quality_cfg["width"],
+                    "height": quality_cfg["height"],
+                    "fps": quality_cfg["fps"],
+                    "chiaki_bitrate_kbps": quality_cfg["chiaki_bitrate_kbps"],
+                    "codec": os.getenv("CHIAKI_CODEC", "h264"),
+                },
+                "credentials": {
+                    "psn_token": creds.psn_token,
+                    "psn_account_id": creds.psn_account_id,
+                    "psn_device_name": creds.psn_device_name,
+                    "psn_device_uid": creds.psn_device_uid,
+                    "ps5_host": creds.ps5_host,
+                    "regist_key": creds.regist_key,
+                    "morning": creds.morning,
+                },
+            }
+
+            try:
+                async with http.post(url, json=native_payload, timeout=ClientTimeout(total=15)) as resp:
+                    body = await resp.text()
+                    return web.Response(
+                        text=body,
+                        status=resp.status,
+                        content_type=resp.content_type or "application/json",
+                    )
+            except Exception as exc:
+                log.warning("native-webrtc offer proxy failed: %s", exc)
+                return web.json_response({"error": "native-webrtc unavailable"}, status=502)
+    finally:
+        if should_close:
+            await http.close()
+
+
+async def handle_native_revoke(request: web.Request) -> web.Response:
+    secret = _get_stream_bridge_secret()
+    token = _extract_bearer_jwt(request)
+    if not secret or not hmac.compare_digest(token.encode("utf-8"), secret.encode("utf-8")):
+        raise _json_error(web.HTTPUnauthorized, "Invalid internal secret")
+
+    payload = await _read_json_dict(request)
+    booking_id = str(payload.get("bookingId") or payload.get("booking_id") or "").strip()
+    console_id = str(payload.get("consoleId") or payload.get("console_id") or "").strip()
+    if not booking_id and not console_id:
+        return web.json_response({"error": "Missing bookingId or consoleId"}, status=400)
+
+    http, should_close = _get_http_session(getattr(request, "app", None))
+    url = f"{_get_native_webrtc_url()}/revoke"
+    try:
+        async with http.post(
+            url,
+            json={"booking_id": booking_id, "console_id": console_id},
+            timeout=ClientTimeout(total=5),
+        ) as resp:
+            body = await resp.text()
+            return web.Response(
+                text=body,
+                status=resp.status,
+                content_type=resp.content_type or "application/json",
+            )
+    except Exception as exc:
+        log.warning("native-webrtc revoke proxy failed: %s", exc)
+        return web.json_response({"ok": False, "error": "native-webrtc unavailable"}, status=502)
+    finally:
+        if should_close:
+            await http.close()
+
+
 async def handle_internal_revoke(request: web.Request) -> web.Response:
     secret = _get_stream_bridge_secret()
     token = _extract_bearer_jwt(request)
@@ -2403,6 +2559,23 @@ async def handle_internal_revoke(request: web.Request) -> web.Response:
     if console_id and not booking_id:
         REVOKED_CONSOLES[console_id] = max(REVOKED_CONSOLES.get(console_id, 0.0), min(revoke_exp, now + 60.0))
 
+    # Best-effort revoke on native-webrtc sidecar so Go sessions honor backend revocations too.
+    http, should_close = _get_http_session(getattr(request, "app", None))
+    try:
+        async with http.post(
+            f"{_get_native_webrtc_url()}/revoke",
+            json={"booking_id": booking_id, "console_id": console_id},
+            timeout=ClientTimeout(total=3),
+        ) as resp:
+            if resp.status < 400:
+                data = await resp.json()
+                closed_count += int(data.get("closed", 0))
+    except Exception:
+        pass
+    finally:
+        if should_close:
+            await http.close()
+
     return web.json_response({"ok": True, "closed": closed_count})
 
 
@@ -2447,6 +2620,9 @@ def create_app() -> web.Application:
     app.router.add_post("/psn/link", handle_psn_link)
     app.router.add_post("/offer", handle_offer)
     app.router.add_post("/internal/revoke", handle_internal_revoke)
+    app.router.add_get("/native/health", handle_native_health)
+    app.router.add_post("/native/offer", handle_native_offer)
+    app.router.add_post("/native/revoke", handle_native_revoke)
 
     web_dir = _resolve_web_dir()
     if web_dir is not None:
