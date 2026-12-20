@@ -104,6 +104,23 @@ func main() {
 		})
 	})
 
+	mux.HandleFunc("GET /test", func(w http.ResponseWriter, r *http.Request) {
+		testHTML := os.Getenv("TEST_HTML_PATH")
+		if testHTML == "" {
+			for _, candidate := range []string{"/usr/local/share/native-webrtc/test.html", "test.html"} {
+				if _, err := os.Stat(candidate); err == nil {
+					testHTML = candidate
+					break
+				}
+			}
+		}
+		if testHTML == "" {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeFile(w, r, testHTML)
+	})
+
 	mux.HandleFunc("POST /offer", func(w http.ResponseWriter, r *http.Request) {
 		var req nativewebrtc.OfferRequest
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {

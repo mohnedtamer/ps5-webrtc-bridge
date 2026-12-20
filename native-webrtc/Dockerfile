@@ -4,7 +4,9 @@ WORKDIR /src/native-webrtc
 COPY native-webrtc/go.mod ./
 COPY native-webrtc/cmd ./cmd
 COPY native-webrtc/internal ./internal
-RUN go mod tidy && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/media-engine ./cmd/media-engine
+RUN go mod tidy \
+    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/media-engine ./cmd/media-engine \
+    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/fake-bridge ./cmd/fake-bridge
 
 FROM debian:bookworm-slim AS chiaki-builder
 
@@ -58,6 +60,7 @@ FROM debian:bookworm-slim
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    ffmpeg \
     libssl3 \
     libopus0 \
     libavcodec59 \
@@ -74,6 +77,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=chiaki-builder /usr/local/bin/chiaki-bridge /usr/local/bin/chiaki-bridge
 COPY --from=chiaki-builder /usr/local/lib/ /usr/local/lib/
 COPY --from=go-builder /out/media-engine /usr/local/bin/media-engine
+COPY --from=go-builder /out/fake-bridge /usr/local/bin/fake-bridge
+COPY native-webrtc/test.html /usr/local/share/native-webrtc/test.html
 RUN ldconfig && useradd --create-home --shell /usr/sbin/nologin appuser
 
 USER appuser

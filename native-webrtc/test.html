@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>native-webrtc Test Harness</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1115;
+      --panel: #171b22;
+      --border: #2a313d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --warn: #eab308;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; display: grid; gap: 14px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    h1 { margin: 0 0 8px; font-size: 1.15rem; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: 0;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 0.9rem;
+      cursor: pointer;
+    }
+    button.secondary { background: #2d3544; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    video {
+      width: 100%;
+      max-height: 60vh;
+      background: #000;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 8px;
+      direction: ltr;
+    }
+    .stat {
+      background: #101319;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .stat .label { color: var(--muted); font-size: 0.72rem; }
+    .stat .val { font-size: 0.95rem; font-weight: 600; margin-top: 2px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      background: #2d3544;
+      direction: ltr;
+    }
+    .badge.ok { background: rgba(34, 197, 94, 0.2); color: var(--ok); }
+    .badge.warn { background: rgba(234, 179, 8, 0.2); color: var(--warn); }
+    .badge.err { background: rgba(239, 68, 68, 0.2); color: var(--err); }
+    pre {
+      margin: 0;
+      max-height: 180px;
+      overflow: auto;
+      background: #101319;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-size: 0.78rem;
+      direction: ltr;
+      text-align: left;
+      white-space: pre-wrap;
+    }
+    label { color: var(--muted); font-size: 0.82rem; }
+    input {
+      background: #101319;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      direction: ltr;
+      width: 240px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>اختبار native-webrtc (بدون PlayStation)</h1>
+      <div class="row">
+        <label>Endpoint:</label>
+        <input id="endpoint" value="/offer" />
+        <button id="btnConnect">اتصال (Connect)</button>
+        <button id="btnDisconnect" class="secondary" disabled>قطع (Disconnect)</button>
+        <span id="pcState" class="badge">pc: idle</span>
+        <span id="iceState" class="badge">ice: idle</span>
+        <span id="dcState" class="badge">gamepad: closed</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <video id="video" autoplay playsinline muted controls></video>
+    </div>
+
+    <div class="card">
+      <div class="stats">
+        <div class="stat"><div class="label">FPS</div><div class="val" id="sFps">-</div></div>
+        <div class="stat"><div class="label">Resolution</div><div class="val" id="sRes">-</div></div>
+        <div class="stat"><div class="label">Bitrate</div><div class="val" id="sBitrate">-</div></div>
+        <div class="stat"><div class="label">Jitter</div><div class="val" id="sJitter">-</div></div>
+        <div class="stat"><div class="label">RTT</div><div class="val" id="sRtt">-</div></div>
+        <div class="stat"><div class="label">Packets Lost</div><div class="val" id="sLost">-</div></div>
+        <div class="stat"><div class="label">Frames Rx / Dec / Drop</div><div class="val" id="sFrames">-</div></div>
+        <div class="stat"><div class="label">ICE Pair</div><div class="val" id="sPair">-</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <span style="font-size:0.85rem;color:var(--muted);">أزرار اختبار Gamepad (تظهر في لوج السيرفر):</span>
+        <button class="secondary gp-btn" data-idx="0" disabled>Cross (X)</button>
+        <button class="secondary gp-btn" data-idx="1" disabled>Circle (O)</button>
+        <button class="secondary gp-btn" data-idx="2" disabled>Square (□)</button>
+        <button class="secondary gp-btn" data-idx="3" disabled>Triangle (△)</button>
+        <button class="secondary gp-btn" data-idx="16" disabled>PS</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <pre id="log"></pre>
+    </div>
+  </div>
+
+  <script>
+    const el = (id) => document.getElementById(id);
+    const logEl = el('log');
+    const videoEl = el('video');
+    let pc = null;
+    let gamepadDC = null;
+    let statsTimer = null;
+    let prevBytes = 0;
+    let prevTs = 0;
+
+    function log(msg) {
+      const ts = new Date().toISOString().slice(11, 23);
+      logEl.textContent += `[${ts}] ${msg}\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function setBadge(id, text, cls) {
+      const b = el(id);
+      b.textContent = text;
+      b.className = 'badge' + (cls ? ' ' + cls : '');
+    }
+
+    function stateClass(s) {
+      if (s === 'connected' || s === 'completed' || s === 'open') return 'ok';
+      if (s === 'connecting' || s === 'checking' || s === 'new') return 'warn';
+      if (s === 'failed' || s === 'disconnected' || s === 'closed') return 'err';
+      return '';
+    }
+
+    function setGamepadEnabled(enabled) {
+      document.querySelectorAll('.gp-btn').forEach((btn) => {
+        btn.disabled = !enabled;
+      });
+    }
+
+    function sendGamepadPress(idx) {
+      if (!gamepadDC || gamepadDC.readyState !== 'open') return;
+      const btnsDown = new Array(18).fill(0);
+      btnsDown[idx] = 1;
+      gamepadDC.send(JSON.stringify({ btns: btnsDown, l2: 0, r2: 0, lx: 0, ly: 0, rx: 0, ry: 0, touchpad: false }));
+      log(`gamepad press idx=${idx}`);
+      setTimeout(() => {
+        if (gamepadDC && gamepadDC.readyState === 'open') {
+          gamepadDC.send(JSON.stringify({ btns: new Array(18).fill(0), l2: 0, r2: 0, lx: 0, ly: 0, rx: 0, ry: 0, touchpad: false }));
+        }
+      }, 150);
+    }
+
+    document.querySelectorAll('.gp-btn').forEach((btn) => {
+      btn.addEventListener('click', () => sendGamepadPress(Number(btn.dataset.idx)));
+    });
+
+    async function pollStats() {
+      if (!pc) return;
+      try {
+        const stats = await pc.getStats();
+        let pair = null;
+        let inboundVideo = null;
+        const candidates = {};
+        stats.forEach((r) => {
+          if (r.type === 'local-candidate' || r.type === 'remote-candidate') {
+            candidates[r.id] = r;
+          }
+          if (r.type === 'candidate-pair' && (r.nominated || r.state === 'succeeded')) {
+            if (!pair || r.nominated) pair = r;
+          }
+          if (r.type === 'inbound-rtp' && r.kind === 'video') {
+            inboundVideo = r;
+          }
+        });
+
+        if (pair) {
+          el('sRtt').textContent = pair.currentRoundTripTime != null
+            ? (pair.currentRoundTripTime * 1000).toFixed(1) + ' ms'
+            : '-';
+          const lc = candidates[pair.localCandidateId];
+          const rc = candidates[pair.remoteCandidateId];
+          el('sPair').textContent = `${lc ? lc.candidateType : '?'} -> ${rc ? `${rc.candidateType} ${rc.address || ''}:${rc.port || ''}` : '?'}`;
+        }
+
+        if (inboundVideo) {
+          el('sFps').textContent = inboundVideo.framesPerSecond != null
+            ? inboundVideo.framesPerSecond.toFixed(1)
+            : '-';
+          el('sRes').textContent = inboundVideo.frameWidth
+            ? `${inboundVideo.frameWidth}x${inboundVideo.frameHeight}`
+            : '-';
+          el('sJitter').textContent = inboundVideo.jitter != null
+            ? (inboundVideo.jitter * 1000).toFixed(2) + ' ms'
+            : '-';
+          el('sLost').textContent = inboundVideo.packetsLost != null ? inboundVideo.packetsLost : 0;
+          el('sFrames').textContent = `${inboundVideo.framesReceived || 0} / ${inboundVideo.framesDecoded || 0} / ${inboundVideo.framesDropped || 0}`;
+
+          const bytes = inboundVideo.bytesReceived || 0;
+          const ts = inboundVideo.timestamp || 0;
+          if (prevTs > 0 && ts > prevTs) {
+            const kbps = ((bytes - prevBytes) * 8) / (ts - prevTs);
+            el('sBitrate').textContent = kbps.toFixed(0) + ' kbps';
+          }
+          prevBytes = bytes;
+          prevTs = ts;
+        }
+      } catch (err) {
+        log('stats error: ' + err.message);
+      }
+    }
+
+    async function connect() {
+      el('btnConnect').disabled = true;
+      el('btnDisconnect').disabled = false;
+      prevBytes = 0;
+      prevTs = 0;
+
+      pc = new RTCPeerConnection({
+        iceServers: [{ urls: ['stun:stun.l.google.com:19302'] }],
+      });
+
+      pc.onconnectionstatechange = () => {
+        setBadge('pcState', 'pc: ' + pc.connectionState, stateClass(pc.connectionState));
+        log('pc state: ' + pc.connectionState);
+      };
+      pc.oniceconnectionstatechange = () => {
+        setBadge('iceState', 'ice: ' + pc.iceConnectionState, stateClass(pc.iceConnectionState));
+        log('ice state: ' + pc.iceConnectionState);
+      };
+      pc.ontrack = (ev) => {
+        log(`ontrack kind=${ev.track.kind}`);
+        if (ev.streams && ev.streams[0]) {
+          videoEl.srcObject = ev.streams[0];
+        } else {
+          const ms = videoEl.srcObject instanceof MediaStream ? videoEl.srcObject : new MediaStream();
+          ms.addTrack(ev.track);
+          videoEl.srcObject = ms;
+        }
+        videoEl.play().catch(() => {});
+      };
+
+      const statusDC = pc.createDataChannel('status');
+      statusDC.onopen = () => log('status DC open');
+      statusDC.onmessage = (ev) => log('status: ' + ev.data);
+
+      gamepadDC = pc.createDataChannel('gamepad');
+      gamepadDC.onopen = () => {
+        setBadge('dcState', 'gamepad: open', 'ok');
+        setGamepadEnabled(true);
+        log('gamepad DC open');
+      };
+      gamepadDC.onclose = () => {
+        setBadge('dcState', 'gamepad: closed', 'err');
+        setGamepadEnabled(false);
+      };
+
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      await new Promise((resolve) => {
+        if (pc.iceGatheringState === 'complete') return resolve();
+        const timer = setTimeout(resolve, 2000);
+        pc.onicegatheringstatechange = () => {
+          if (pc.iceGatheringState === 'complete') {
+            clearTimeout(timer);
+            resolve();
+          }
+        };
+      });
+
+      const endpoint = el('endpoint').value.trim() || '/offer';
+      log('sending offer to ' + endpoint);
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sdp: pc.localDescription.sdp,
+          type: 'offer',
+          booking_id: 'test-booking-1',
+          console_id: 'test-console-1',
+          allow_ps_button: true,
+          ice_servers: [{ urls: ['stun:stun.l.google.com:19302'] }],
+          quality: {
+            resolution: '720p',
+            width: 1280,
+            height: 720,
+            fps: 60,
+            chiaki_bitrate_kbps: 2500,
+            codec: 'h264',
+          },
+          credentials: {},
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+      log('received answer');
+      await pc.setRemoteDescription(data);
+      statsTimer = setInterval(pollStats, 1000);
+    }
+
+    function disconnect() {
+      if (statsTimer) {
+        clearInterval(statsTimer);
+        statsTimer = null;
+      }
+      if (pc) {
+        pc.close();
+        pc = null;
+      }
+      gamepadDC = null;
+      videoEl.srcObject = null;
+      setGamepadEnabled(false);
+      setBadge('pcState', 'pc: closed', 'err');
+      setBadge('iceState', 'ice: closed', 'err');
+      setBadge('dcState', 'gamepad: closed', 'err');
+      el('btnConnect').disabled = false;
+      el('btnDisconnect').disabled = true;
+      fetch('/revoke', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ booking_id: 'test-booking-1', console_id: 'test-console-1' }),
+      }).catch(() => {});
+    }
+
+    el('btnConnect').addEventListener('click', () => {
+      connect().catch((err) => {
+        log('connect failed: ' + err.message);
+        disconnect();
+      });
+    });
+    el('btnDisconnect').addEventListener('click', disconnect);
+  </script>
+</body>
+</html>
