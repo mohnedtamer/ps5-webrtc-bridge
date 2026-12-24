@@ -80,9 +80,9 @@
   function readSavedEngine() {
     try {
       const saved = localStorage.getItem("pxraid_engine");
-      return saved === "native" ? "native" : "python";
+      return saved === "python" ? "python" : "native";
     } catch (_) {
-      return "python";
+      return "native";
     }
   }
 
@@ -695,7 +695,7 @@
   }
   if (engineSelect) {
     engineSelect.addEventListener("change", () => {
-      selectedEngine = engineSelect.value === "native" ? "native" : "python";
+      selectedEngine = engineSelect.value === "python" ? "python" : "native";
       saveEngine(selectedEngine);
       if (pc || isConnecting) {
         disconnect(false);

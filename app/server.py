@@ -1987,7 +1987,13 @@ async def cors_middleware(request: web.Request, handler) -> web.StreamResponse:
     return resp
 
 
+def _is_production() -> bool:
+    return os.getenv("ENV", "production").strip().lower() not in ("dev", "development", "test", "local")
+
+
 def _is_fake_bridge_mode() -> bool:
+    if _is_production():
+        return False
     return os.getenv("CHIAKI_BRIDGE_BIN", "").strip() == "/usr/local/bin/fake-bridge"
 
 
@@ -2630,8 +2636,7 @@ def _make_static_handler(file_path: Path, content_type: str):
 
 
 def create_app() -> web.Application:
-    is_prod = os.getenv("ENV", "production").strip().lower() not in ("dev", "development", "test", "local")
-    if is_prod and not _get_stream_bridge_secret():
+    if _is_production() and not _get_stream_bridge_secret():
         raise RuntimeError("STREAM_BRIDGE_SECRET is required in production")
 
     app = web.Application(middlewares=[cors_middleware, stream_auth_middleware])

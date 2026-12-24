@@ -11,3 +11,16 @@ services:
     build:
       context: .
       dockerfile: app/Dockerfile
+  native-webrtc:
+    restart: unless-stopped
+    container_name: ps5-native-webrtc
+    network_mode: host
+    cpus: "3.5"
+    mem_limit: 8g
+    env_file:
+      - .env
+    environment:
+      - NATIVE_WEBRTC_ADDR=127.0.0.1:8081
+    build:
+      context: .
+      dockerfile: native-webrtc/Dockerfile

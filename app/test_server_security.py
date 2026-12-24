@@ -876,6 +876,26 @@ class ServerSecurityTests(unittest.TestCase):
         self.assertEqual(snap2["total_dropped"], 2)
         self.assertEqual(snap2["total_dropped_by_reason"]["queue_evict"], 1)
 
+    def test_fake_bridge_auth_bypass_disabled_in_production(self) -> None:
+        os.environ["CHIAKI_BRIDGE_BIN"] = "/usr/local/bin/fake-bridge"
+
+        os.environ["ENV"] = "production"
+        self.assertFalse(server._is_fake_bridge_mode())
+
+        async def _next(_req):
+            return server.web.Response(status=200, text="ok")
+
+        for path in ("/offer", "/native/offer"):
+            with self.assertRaises(server.web.HTTPUnauthorized):
+                asyncio.run(server.stream_auth_middleware(FakeRequest(method="POST", path=path), _next))
+
+        os.environ.pop("ENV", None)
+        self.assertFalse(server._is_fake_bridge_mode())
+
+        for env_name in ("development", "dev", "test", "local"):
+            os.environ["ENV"] = env_name
+            self.assertTrue(server._is_fake_bridge_mode())
+
 
 if __name__ == "__main__":
     unittest.main()

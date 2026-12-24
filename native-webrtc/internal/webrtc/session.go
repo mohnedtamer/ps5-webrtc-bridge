@@ -54,7 +54,7 @@ type OfferRequest struct {
 	ConsoleID    string            `json:"console_id"`
 	Exp          float64           `json:"exp"`
 	AllowPS      bool              `json:"allow_ps_button"`
-	AutoOpenGame bool              `json:"auto_open_game"`
+	AutoOpenGame *bool             `json:"auto_open_game,omitempty"`
 	ICEServers   []ICEServerConfig `json:"ice_servers"`
 	Quality      QualityConfig     `json:"quality"`
 	Credentials  Credentials       `json:"credentials"`
@@ -181,6 +181,12 @@ type Session struct {
 	streamReady   atomic.Bool
 	streamFailed  atomic.Bool
 
+	allowPS        bool
+	autoOpenGame   bool
+	autoOpenOnce   sync.Once
+	sawManualInput atomic.Bool
+	ctx            context.Context
+
 	telemetry *Telemetry
 	cancel    context.CancelFunc
 	closeOnce sync.Once
@@ -189,7 +195,7 @@ type Session struct {
 
 const (
 	defaultUDPPortMin = 40200
-	defaultUDPPortMax = 40400
+	defaultUDPPortMax = 41200
 	recommendedUDPBuf = 8388608 // 8 MB
 )
 
@@ -329,13 +335,16 @@ func StartSession(parentCtx context.Context, bridgeBin string, req OfferRequest,
 	}
 
 	sess := &Session{
-		BookingID:  req.BookingID,
-		ConsoleID:  req.ConsoleID,
-		pc:         pc,
-		videoTrack: videoTrack,
-		audioTrack: audioTrack,
-		telemetry:  NewTelemetry(ParseTelemetryInterval()),
-		cancel:     cancel,
+		BookingID:    req.BookingID,
+		ConsoleID:    req.ConsoleID,
+		pc:           pc,
+		videoTrack:   videoTrack,
+		audioTrack:   audioTrack,
+		allowPS:      req.AllowPS,
+		autoOpenGame: req.AutoOpenGame != nil && *req.AutoOpenGame && !req.AllowPS,
+		ctx:          ctx,
+		telemetry:    NewTelemetry(ParseTelemetryInterval()),
+		cancel:       cancel,
 	}
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
@@ -357,6 +366,7 @@ func StartSession(parentCtx context.Context, bridgeBin string, req OfferRequest,
 				if msg.IsString {
 					var gs bridge.GamepadState
 					if json.Unmarshal(msg.Data, &gs) == nil {
+						sess.sawManualInput.Store(true)
 						sess.sendStdin(bridge.FormatGamepadCommand(gs, req.AllowPS))
 					}
 				}
@@ -443,6 +453,14 @@ func (s *Session) startChiakiBridge(ctx context.Context, bridgeBin string, req O
 		"CHIAKI_BITRATE="+strconv.Itoa(bitrate),
 		"CHIAKI_CODEC=h264",
 	)
+	if req.AutoOpenGame != nil {
+		// Note: chiaki_bridge.c ignores AUTO_OPEN_GAME; Session.autoOpenGameAfterReady performs the Cross tap.
+		if *req.AutoOpenGame {
+			env = append(env, "AUTO_OPEN_GAME=1")
+		} else {
+			env = append(env, "AUTO_OPEN_GAME=0")
+		}
+	}
 	if req.Credentials.PSNToken != "" && req.Credentials.PSNAccountID != "" {
 		env = append(env,
 			"PSN_OAUTH_TOKEN="+req.Credentials.PSNToken,
@@ -533,6 +551,11 @@ func (s *Session) readStdoutLoop(r io.Reader, frameDuration time.Duration) {
 					Message:  "تم الاتصال بالبث المباشر",
 					Progress: 100,
 				})
+				if s.autoOpenGame && !s.allowPS {
+					s.autoOpenOnce.Do(func() {
+						go s.autoOpenGameAfterReady()
+					})
+				}
 			}
 		case bridge.PacketAudio:
 			// Direct Opus passthrough to WebRTC without PCM decode/re-encode.
@@ -542,6 +565,47 @@ func (s *Session) readStdoutLoop(r io.Reader, frameDuration time.Duration) {
 			})
 		}
 	}
+}
+
+func parseAutoOpenGameDelay() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("AUTO_OPEN_GAME_DELAY_SEC"))
+	if raw == "" {
+		return 2 * time.Second
+	}
+	sec, err := strconv.ParseFloat(raw, 64)
+	if err != nil || sec < 0 {
+		return 2 * time.Second
+	}
+	return time.Duration(sec * float64(time.Second))
+}
+
+func (s *Session) autoOpenGameAfterReady() {
+	delay := parseAutoOpenGameDelay()
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-timer.C:
+		}
+	}
+	if s.allowPS || s.closed.Load() || s.streamFailed.Load() || !s.streamReady.Load() || s.sawManualInput.Load() {
+		return
+	}
+	s.sendStdin(bridge.FormatGamepadCommand(bridge.GamepadState{Btns: []any{1}}, s.allowPS))
+
+	releaseTimer := time.NewTimer(120 * time.Millisecond)
+	defer releaseTimer.Stop()
+	select {
+	case <-s.ctx.Done():
+		return
+	case <-releaseTimer.C:
+	}
+	if s.closed.Load() || s.sawManualInput.Load() {
+		return
+	}
+	s.sendStdin(bridge.FormatGamepadCommand(bridge.GamepadState{Btns: []any{0}}, s.allowPS))
 }
 
 func (s *Session) readStderrLoop(r io.Reader) {

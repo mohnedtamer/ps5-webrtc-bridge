@@ -18,6 +18,8 @@ services:
     container_name: ps5-native-webrtc
     restart: unless-stopped
     network_mode: host
+    cpus: "3.5"
+    mem_limit: 8g
     env_file:
       - .env
     environment:
